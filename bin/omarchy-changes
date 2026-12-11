@@ -1,0 +1,1654 @@
+#!/usr/bin/env python3
+"""omarchy-changes: a change log for an Omarchy install.
+
+Records what was changed (by Claude Code sessions or by hand), keeps every
+state in a private git repository, and produces the JSON the change log panel
+shows. This file is the whole backend; it lives inside the plugin folder and
+is found by the panel through its own path.
+
+  omarchy-changes setup [options] start recording: repository, timer, and (if
+                                  Claude Code is installed) its Stop hook
+      --no-timer                  do not install the 15-minute timer
+      --claude-hook | --no-claude-hook
+                                  add the Stop hook (default: only if ~/.claude exists)
+      --summaries on|off          let the summarizer write titles (default: off)
+  omarchy-changes status          print what is set up, as JSON
+  omarchy-changes uninstall [--purge]  stop recording; --purge also deletes the log
+  omarchy-changes checkpoint TITLE     record everything pending as one entry
+  omarchy-changes undo ID [--dry-run]  revert an entry's files (only those unchanged since);
+                                       /etc files go through one pkexec password prompt
+  omarchy-changes list            print the log as plain text
+  omarchy-changes json            print the panel's JSON
+
+Used by the timer, the hook and the panel:
+  omarchy-changes auto            timer entry point: record manual changes
+  omarchy-changes hook            Claude Code Stop hook (reads hook JSON on stdin)
+  omarchy-changes record ...      what the hook runs in the background
+  omarchy-changes summarize ID    write a short title/summary with the summarizer
+  omarchy-changes snapshot        commit the tracked files if they changed
+  omarchy-changes init            create the repository and the first snapshot
+  omarchy-changes seed FILE       import hand-written entries (history)
+
+--lang CODE anywhere on the command line picks the language of the output
+(default: Omarchy's language).
+
+Everything stays on this machine in ~/.local/share/omarchy-changes (mode 700).
+Secrets are stored as they are, shown masked by the panel, and masked before
+any text is handed to a summarizer. What is tracked, and whether summaries are
+written at all, is set in ~/.config/omarchy-changes/config.json (see README).
+"""
+
+import datetime as dt
+import difflib
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+SELF = os.path.realpath(__file__)
+PLUGIN = os.path.dirname(os.path.dirname(SELF))
+I18N_DIR = os.path.join(PLUGIN, "i18n")
+DATA = os.path.join(HOME, ".local/share/omarchy-changes")
+GITDIR = os.path.join(DATA, "repo")
+ENTRIES = os.path.join(DATA, "entries.json")
+STATE = os.path.join(DATA, "state")
+CONFIG = os.path.join(DATA, "config.json")
+USER_CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                           "omarchy-changes", "config.json")
+OMARCHY = os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")
+CHILD_ENV = "OMARCHY_CHANGES_CHILD"
+STATE_REL = os.path.relpath(STATE, HOME)
+BIN_LINK = os.path.join(HOME, ".local/bin/omarchy-changes")
+UNIT_DIR = os.path.join(HOME, ".config/systemd/user")
+CLAUDE_SETTINGS = os.path.join(HOME, ".claude/settings.json")
+
+# Paths under $HOME that are versioned by default. Anything else (browser
+# profiles, caches, histories, documents) is deliberately left out. Add your
+# own with "track" in the user config, drop some with "untrack".
+DEFAULT_TRACKED = [
+    ".config/hypr", ".config/omarchy", ".config/omarchy-changes", ".config/uwsm", ".config/foot",
+    ".config/alacritty", ".config/kitty", ".config/ghostty", ".config/starship.toml",
+    ".config/mimeapps.list", ".config/chrome-flags.conf", ".config/chromium-flags.conf",
+    ".config/git", ".config/btop", ".config/tmux", ".config/lazygit", ".config/fastfetch",
+    ".config/user-dirs.dirs", ".config/gtk-3.0/bookmarks", ".config/fcitx5/profile",
+    ".config/fcitx5/conf", ".config/wireplumber", ".config/xdg-desktop-portal",
+    ".config/systemd/user", ".config/environment.d", ".config/autostart",
+    ".local/bin", ".bashrc", ".bash_profile", ".claude/settings.json",
+    STATE_REL,
+]
+DEFAULT_EXCLUDE = ["*.bak", "*.bak.*", "*.bak-*", "*.log", "*.sock*", "*.pid", "__pycache__", "*.pyc"]
+# System files worth remembering, mirrored (readable ones only) into state/etc.
+DEFAULT_ETC = ["/etc/systemd/sleep.conf.d", "/etc/systemd/logind.conf.d", "/etc/systemd/system",
+               "/etc/udev/rules.d", "/etc/modprobe.d", "/etc/bluetooth", "/etc/UPower",
+               "/etc/NetworkManager/conf.d", "/etc/environment", "/etc/hosts", "/etc/fstab",
+               "/etc/default", "/etc/mkinitcpio.conf", "/etc/mkinitcpio.conf.d",
+               "/etc/vconsole.conf", "/etc/locale.conf", "/etc/pacman.conf",
+               "/etc/systemd/resolved.conf.d", "/etc/X11/xorg.conf.d"]
+# Personal settings shown whole in the comparison with the original install.
+DEFAULT_SETTINGS = [".config/omarchy/language", ".config/omarchy/defaults", ".config/uwsm/env.d",
+                    ".config/mimeapps.list"]
+DEFAULT_SUMMARIZER = ["claude", "-p", "--model", "haiku", "--no-session-persistence"]
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def home_paths(value):
+    """Relative paths under $HOME from a config list; anything else is dropped."""
+    out = []
+    for p in value if isinstance(value, list) else []:
+        if not isinstance(p, str):
+            continue
+        p = p.strip()
+        if p.startswith("~/"):
+            p = p[2:]
+        elif p.startswith(HOME + "/"):
+            p = p[len(HOME) + 1:]
+        p = p.rstrip("/")
+        if p and not p.startswith("/") and ".." not in p.split("/") and len(p) < 300:
+            out.append(p)
+    return out
+
+
+def etc_paths(value):
+    return [p.rstrip("/") for p in (value if isinstance(value, list) else [])
+            if isinstance(p, str) and p.startswith("/etc/") and ".." not in p.split("/") and len(p) < 300]
+
+
+def user_config():
+    c = load_json(USER_CONFIG, {})
+    return c if isinstance(c, dict) else {}
+
+
+def _unique(items):
+    return list(dict.fromkeys(items))
+
+
+_cfg = user_config()
+_untrack = set(home_paths(_cfg.get("untrack")))
+TRACKED = _unique([p for p in DEFAULT_TRACKED + home_paths(_cfg.get("track")) if p not in _untrack])
+EXCLUDE_GLOBS = _unique(DEFAULT_EXCLUDE + [g for g in _cfg.get("exclude", []) if isinstance(g, str) and g and "\n" not in g]
+                        if isinstance(_cfg.get("exclude", []), list) else DEFAULT_EXCLUDE)
+ETC_ROOTS = _unique(DEFAULT_ETC + etc_paths(_cfg.get("etc")))
+SETTINGS = _unique(DEFAULT_SETTINGS + home_paths(_cfg.get("settings")))
+RELEVANT_PREFIXES = [os.path.join(HOME, p) for p in (".config", ".local/bin", ".bashrc",
+                     ".bash_profile", ".claude/settings")] + ["/etc/"]
+
+
+# ---------------------------------------------------------------- language
+
+LANG = None          # set by --lang
+_catalogs = {}
+
+
+def language():
+    """--lang, else "language" in the user config, else Omarchy's language, else English."""
+    if LANG:
+        return LANG
+    code = _cfg.get("language")
+    if not isinstance(code, str) or not code.strip():
+        try:
+            with open(os.path.join(HOME, ".config/omarchy/language")) as f:
+                code = f.read()
+        except OSError:
+            code = ""
+    code = code.strip()
+    return code if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", code) else "en"
+
+
+def catalog(code):
+    if code not in _catalogs:
+        c = load_json(os.path.join(I18N_DIR, code + ".json"), {})
+        _catalogs[code] = c if isinstance(c, dict) else {}
+    return _catalogs[code]
+
+
+def tr(key, *args, n=None):
+    """A backend string from the plugin's catalogs (i18n/<lang>.json, keys
+    "backend.<key>"), falling back to the base language, then English, then
+    the key. Plural entries are objects; `n` picks "one" or "other"."""
+    code = language()
+    text = None
+    for c in _unique([code, code.split("-")[0], "en"]):
+        v = catalog(c).get("backend." + key)
+        if isinstance(v, dict):
+            v = v.get("one" if n == 1 else "other") or v.get("other")
+        if isinstance(v, str):
+            text = v
+            break
+    if text is None:
+        text = key
+    for i, a in enumerate(args, 1):
+        text = text.replace("%" + str(i), str(a))
+    return text
+
+
+MAX_LINES = 220          # per item in the panel
+MAX_FILE_BYTES = 512 * 1024
+
+SECRET_FILES = re.compile(r"(rclone\.conf|credentials|secret|token|\.pem$|\.key$|id_rsa|id_ed25519|\.netrc)", re.I)
+SECRET_KEY = re.compile(
+    r"""(?ix)(["']?\b[\w.-]*(pass(word|wd)?|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|
+    credential|auth|cookie|session[_-]?id|client[_-]?id|2fa[\w]*|otp|pin)\b[\w.-]*["']?\s*[:=]\s*["']?)([^\s"',}]{3,})""")
+SECRET_TOKEN = re.compile(r"\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abp]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_.-]+)")
+ASSIGN = re.compile(r"""^(\s*["']?[\w.-]+["']?\s*[:=]\s*["']?)(.+?)(["',]?\s*)$""")
+
+
+# ---------------------------------------------------------------- helpers
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def iso(t):
+    return t.astimezone().isoformat(timespec="seconds")
+
+
+def parse_time(s):
+    s = s.strip().replace("Z", "+00:00")
+    m = re.match(r"(.*[T ]\d\d:\d\d(:\d\d(\.\d+)?)?)([+-]\d\d)(\d\d)$", s)
+    if m:
+        s = m.group(1) + m.group(4) + ":" + m.group(5)
+    t = dt.datetime.fromisoformat(s)
+    if t.tzinfo is None:
+        t = t.astimezone()
+    return t.astimezone()
+
+
+def git(*args, check=True, input=None):
+    r = subprocess.run(["git", "--git-dir", GITDIR, "--work-tree", HOME, "-c", "advice.addEmbeddedRepo=false", *args],
+                       capture_output=True, text=True, input=input, cwd=HOME,
+                       env={**os.environ, "GIT_AUTHOR_NAME": "omarchy-changes",
+                            "GIT_AUTHOR_EMAIL": "omarchy-changes@localhost",
+                            "GIT_COMMITTER_NAME": "omarchy-changes",
+                            "GIT_COMMITTER_EMAIL": "omarchy-changes@localhost"})
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+class Lock:
+    def __enter__(self):
+        os.makedirs(DATA, exist_ok=True)
+        self.f = open(os.path.join(DATA, ".lock"), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_entries():
+    return load_json(ENTRIES, [])
+
+
+def save_entries(entries):
+    entries.sort(key=lambda e: e.get("start", ""))
+    save_json(ENTRIES, entries)
+
+
+def short(p):
+    return p.replace(HOME, "~", 1) if p.startswith(HOME) else p
+
+
+def relevant(path):
+    return any(path.startswith(p) for p in RELEVANT_PREFIXES) and "/.local/share/omarchy-changes/repo" not in path
+
+
+# ---------------------------------------------------------------- secrets
+
+def mask_text(text, path=""):
+    """Return text with secret values replaced by dots."""
+    out = SECRET_KEY.sub(lambda m: m.group(1) + "••••••", text)
+    out = SECRET_TOKEN.sub("••••••", out)
+    if path and SECRET_FILES.search(path):
+        m = ASSIGN.match(out)
+        if m and "••" not in m.group(2) and not out.lstrip().startswith(("[", "#")):
+            out = m.group(1) + "••••••" + m.group(3)
+    return out
+
+
+def line(t, text, path=""):
+    text = text.rstrip("\n")
+    if len(text) > 400:
+        text = text[:400] + " …"
+    masked = mask_text(text, path)
+    d = {"t": t, "s": masked}
+    if masked != text:
+        d["r"] = text
+    return d
+
+
+# ---------------------------------------------------------------- snapshot
+
+def ensure_repo():
+    if os.path.isdir(GITDIR):
+        return
+    os.makedirs(DATA, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    subprocess.run(["git", "init", "-q", "--bare", GITDIR], check=True)
+    git("config", "core.bare", "false")
+    git("config", "core.worktree", HOME)
+    git("config", "status.showUntrackedFiles", "no")
+    write_exclude()
+
+
+def write_exclude():
+    with open(os.path.join(GITDIR, "info", "exclude"), "w") as f:
+        f.write("\n".join(EXCLUDE_GLOBS) + "\n")
+
+
+def write_state():
+    """Mirror things that do not live in $HOME into state/ so git sees them."""
+    os.makedirs(STATE, exist_ok=True)
+    try:
+        pk = subprocess.run(["pacman", "-Qe"], capture_output=True, text=True, timeout=30).stdout
+        names = sorted(l.split()[0] for l in pk.splitlines() if l.strip())
+        with open(os.path.join(STATE, "packages.txt"), "w") as f:
+            f.write("\n".join(names) + "\n")
+    except Exception:
+        pass
+    etc_dir = os.path.join(STATE, "etc")
+    seen = set()
+    for root in ETC_ROOTS:
+        files = []
+        if os.path.isfile(root):
+            files = [root]
+        elif os.path.isdir(root):
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if not d.endswith(".wants") and not d.endswith(".requires")]
+                files += [os.path.join(dp, n) for n in fns]
+        for src in files:
+            if os.path.islink(src) or not os.access(src, os.R_OK):
+                continue
+            try:
+                if os.path.getsize(src) > MAX_FILE_BYTES:
+                    continue
+                dst = os.path.join(etc_dir, src[len("/etc/"):])
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(src, "rb") as a:
+                    data = a.read()
+                old = None
+                if os.path.exists(dst):
+                    with open(dst, "rb") as b:
+                        old = b.read()
+                if old != data:
+                    with open(dst, "wb") as b:
+                        b.write(data)
+                seen.add(dst)
+            except OSError:
+                pass
+    for dp, dns, fns in os.walk(etc_dir):
+        for n in fns:
+            p = os.path.join(dp, n)
+            if p not in seen:
+                os.remove(p)
+
+
+def snapshot(message):
+    """Commit tracked files; return the new commit id or None if nothing changed."""
+    ensure_repo()
+    write_exclude()
+    write_state()
+    tracked_before = set(git("ls-files", check=False).splitlines())
+    paths = []
+    for p in TRACKED:
+        full = os.path.join(HOME, p)
+        if os.path.lexists(full) or any(t == p or t.startswith(p + "/") for t in tracked_before):
+            paths.append(p)
+    if paths:
+        try:
+            git("add", "-A", "--", *paths)
+        except RuntimeError:
+            # One path git cannot add (say, a repository without a commit)
+            # must not keep the others from being recorded.
+            for p in paths:
+                git("add", "-A", "--", p, check=False)
+    if not git("status", "--porcelain", "--untracked-files=no", check=False).strip():
+        return None
+    git("commit", "-q", "--no-verify", "-m", message)
+    return git("rev-parse", "HEAD").strip()
+
+
+def commit_files(sha):
+    out = git("show", "--name-status", "--format=", sha, check=False)
+    files = []
+    for l in out.splitlines():
+        parts = l.split("\t")
+        if len(parts) >= 2:
+            files.append(parts[-1])
+    return files
+
+
+# ---------------------------------------------------------------- transcripts
+
+MUTATING = re.compile(
+    r"(\bsed\s+-i|\btee\b|(^|[^0-9&])>>?\s*[~/$\"]|\bcp\b|\bmv\b|\brm\b|\bln\s+-s|\bmkdir\b|\bchmod\b|\bchown\b"
+    r"|\binstall\s+-|\bpacman\s+-[SRU]|\byay\b|\bparu\b|\bomarchy[- ](bar|pkg|default|theme|font|toggle|hook|install|remove|setup"
+    r"|plugin|hyprland|display|device|language|region|powerprofiles|refresh|webapp|tui|icons|dock)"
+    r"|\bsystemctl\s+(--user\s+)?(enable|disable|mask|unmask|edit)|\bpkexec\b|\bsudo\b|\bgsettings\s+set|\bxdg-mime\s+default"
+    r"|\brclone\s+config|\bbluetoothctl\s+(pair|trust|connect|remove)|\bnmcli\b.*\b(add|modify|delete)\b|\bgit\s+config"
+    r"|\bsuperwhisper\s+\w+\s+set|cat\s+>|python3?\s+(-I\s+)?-\s*<<|\bwrite_text|open\([^)]*['\"]w)")
+READONLY_START = re.compile(r"^\s*(cat|ls|grep|rg|find|head|tail|echo|which|command -v|stat|file|journalctl|hyprctl (monitors|clients|devices|configerrors|getoption)|pacman -Q|omarchy (version|commands|--help))\b")
+
+
+def is_user_prompt(c):
+    if not isinstance(c, str):
+        return False
+    c = c.strip()
+    if re.fullmatch(r"(\[Image[^\]]*\]\s*)+", c):
+        return False
+    return bool(c) and not c.startswith(("<local-command", "<command-", "<task-notification", "<system-reminder", "[Request interrupted"))
+
+
+def clean_prompt(c):
+    c = re.sub(r"</?pasted_content[^>]*>", "", c)
+    return re.sub(r"\s+", " ", c).strip()[:600]
+
+
+def read_transcript(path, start_line=0, window=None):
+    """Return (prompts, commands, ops, last_line, first_ts, last_ts)."""
+    prompts, cmds, ops = [], [], []
+    first = last = None
+    n = 0
+    try:
+        f = open(path)
+    except OSError:
+        return prompts, cmds, ops, start_line, None, None
+    with f:
+        for n, l in enumerate(f, 1):
+            if n <= start_line:
+                continue
+            try:
+                d = json.loads(l)
+            except ValueError:
+                continue
+            ts = d.get("timestamp")
+            if not ts:
+                continue
+            t = parse_time(ts)
+            if window and not (window[0] <= t <= window[1]):
+                continue
+            m = d.get("message") or {}
+            c = m.get("content")
+            if d.get("type") == "user" and not d.get("isCompactSummary") and not d.get("isMeta") and is_user_prompt(c):
+                prompts.append({"time": iso(t), "text": clean_prompt(c)})
+                first = first or t
+                last = t
+            elif d.get("type") == "assistant" and isinstance(c, list):
+                for b in c:
+                    if b.get("type") != "tool_use":
+                        continue
+                    name, inp = b.get("name"), b.get("input") or {}
+                    if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                        fp = inp.get("file_path", "")
+                        if not relevant(fp):
+                            continue
+                        if name == "Write":
+                            ops.append({"time": iso(t), "path": fp, "kind": "write", "new": inp.get("content", "")})
+                        elif name == "MultiEdit":
+                            for e in inp.get("edits", []):
+                                ops.append({"time": iso(t), "path": fp, "kind": "edit", "old": e.get("old_string", ""), "new": e.get("new_string", "")})
+                        else:
+                            ops.append({"time": iso(t), "path": fp, "kind": "edit", "old": inp.get("old_string", ""), "new": inp.get("new_string", "")})
+                        first = first or t
+                        last = t
+                    elif name == "Bash":
+                        cmd = inp.get("command", "")
+                        if MUTATING.search(cmd) and not READONLY_START.match(cmd.split("\n")[0]) or MUTATING.search(cmd) and "\n" in cmd:
+                            cmds.append({"time": iso(t), "cmd": cmd[:4000], "why": (inp.get("description") or "")[:200]})
+                            first = first or t
+                            last = t
+    return prompts, cmds, ops, n, first, last
+
+
+# ---------------------------------------------------------------- entries
+
+def find_entry(entries, eid):
+    for e in entries:
+        if e["id"] == eid:
+            return e
+    return None
+
+
+# Commands that change a file without naming it.
+IMPLIED = [
+    (re.compile(r"\bomarchy[- ](bar|dock|plugin)\b|omarchy-shell\b"), ".config/omarchy/shell.json"),
+    (re.compile(r"\bomarchy[- ](default|webapp|tui)\b|\bxdg-mime\b"), ".config/mimeapps.list"),
+    (re.compile(r"\bomarchy[- ](hyprland|display|device)\b"), ".config/hypr/"),
+    (re.compile(r"\bomarchy[- ](language|region)\b"), ".config/omarchy/language"),
+    (re.compile(r"\bomarchy[- ](hook)\b"), ".config/omarchy/hooks/"),
+    (re.compile(r"\brclone\s+config\b"), ".config/rclone/"),
+    (re.compile(r"\bsuperwhisper\b"), ".config/superwhisper/"),
+    (re.compile(r"\bpacman\s+-[SR]|\byay\b|\bparu\b|\bomarchy[- ](pkg|install|remove)\b|pkg-add"), os.path.relpath(STATE, HOME) + "/packages.txt"),
+]
+
+
+def session_activity(transcript, start):
+    """What a transcript did since `start`: (prompts, cmds, ops, last_line, first_t, last_t, text)."""
+    prompts, cmds, ops, last, first_t, last_t = read_transcript(transcript, start)
+    text = "\n".join([o["path"] for o in ops] + [c["cmd"] for c in cmds])
+    return prompts, cmds, ops, last, first_t, last_t, text
+
+
+def claims(text, f):
+    """How strongly a session's actions claim tracked file f: 2 named, 1 implied, 0 not."""
+    if not text:
+        return 0
+    if f.startswith(STATE_REL + "/etc/"):
+        keys = ["/etc/" + f.split("state/etc/", 1)[1]]
+    elif f.startswith(STATE_REL + "/"):
+        keys = []
+    else:
+        keys = [os.path.join(HOME, f), "~/" + f, "$HOME/" + f]
+    if any(k in text for k in keys):
+        return 2
+    base = os.path.basename(f)
+    if len(base) >= 6 and re.search(r"(^|[/\s\"'])" + re.escape(base) + r"($|[\s\"';])", text, re.M):
+        return 2
+    for rx, target in IMPLIED:
+        if (f == target or (target.endswith("/") and f.startswith(target))) and rx.search(text):
+            return 1
+    return 0
+
+
+TURNS = os.path.join(DATA, "turns.json")
+
+
+def turn_of(sid, prompts, turns):
+    """The request a session is working on: its latest prompt in the new part
+    of the transcript, else the one it was on last time."""
+    latest = max((p["time"] for p in prompts), default=None)
+    known = turns.get(sid)
+    return max(t for t in (latest, known) if t) if (latest or known) else None
+
+
+def turn_entry(entries, sid, turn, tp, t):
+    """The entry for one request of one session, created on first use."""
+    for e in entries:
+        if e.get("session") == sid and e.get("turn") == turn and turn:
+            return e
+    key = re.sub(r"[^0-9]", "", (turn or iso(t)))[:14]
+    return new_entry(entries, f"claude-{sid}@{key}", "agent", parse_time(turn) if turn else t,
+                     session=sid, transcript=tp, turn=turn)
+
+
+def new_entry(entries, eid, kind, t, **extra):
+    e = {"id": eid, "kind": kind, "start": iso(t), "end": iso(t), "title": "", "summary": "", "auto": True,
+         "commits": [], "files": {}, "prompts": [], "commands": [], "ops": [], "notes": {}}
+    e.update(extra)
+    entries.append(e)
+    return e
+
+
+def manual_title(files):
+    names = [os.path.basename(f) for f in files if not f.endswith("packages.txt")]
+    if any(f.endswith("packages.txt") for f in files):
+        names.append(tr("packages"))
+    return tr("manualTitle", ", ".join(names[:3]) + (" …" if len(names) > 3 else ""))
+
+
+def commit_and_attribute(message, session=None, transcript=None):
+    """Snapshot, then give every changed file to the session that changed it.
+
+    The session that triggered the snapshot wins files it names; files another
+    Claude session (active in the last 30 minutes) names go to that one; what
+    nobody names goes to `session` only if it was the only one making changes,
+    else to an entry of its own ("Von Hand"). Must be called with the lock
+    held. Returns (entry ids to summarize, the session's own activity)."""
+    entries = load_entries()
+    offsets = load_json(os.path.join(DATA, "offsets.json"), {})
+    turns = load_json(TURNS, {})
+    acts = {}
+    if session:
+        acts[session] = (transcript,) + session_activity(transcript, offsets.get(session, 0))
+    for tp in glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl")):
+        sid = os.path.basename(tp)[:-6]
+        if sid in acts or dt.datetime.now().timestamp() - os.path.getmtime(tp) > 1800:
+            continue
+        a = session_activity(tp, offsets.get(sid, 0))
+        if a[1] or a[2]:
+            acts[sid] = (tp,) + a
+    sha = snapshot(message)
+    touched = []
+    if sha:
+        owners = {}
+        for f in commit_files(sha):
+            best, score = None, 0
+            for sid, a in acts.items():
+                sc = claims(a[7], f) + (0.5 if sid == session else 0)
+                if sc >= 1 and sc > score:
+                    best, score = sid, sc
+            if best is None and session and len([s for s, a in acts.items() if a[2] or a[3]]) == 1 and (acts[session][2] or acts[session][3]):
+                best = session
+            owners.setdefault(best, []).append(f)
+        t = now()
+        for owner, files in owners.items():
+            if owner is None:
+                e = new_entry(entries, "manual-" + sha[:10], "manual", t, dirty=True)
+                e["title"] = manual_title(files)
+            else:
+                e = turn_entry(entries, owner, turn_of(owner, acts[owner][1], turns), acts[owner][0], t)
+                e["end"] = iso(max(t, parse_time(e.get("end") or e["start"])))
+                e["dirty"] = True
+            e["commits"].append(sha)
+            e.setdefault("files", {})[sha] = files
+            touched.append(e["id"])
+    if session:
+        tp, prompts, cmds, ops, last_line, first_t, last_t, _ = acts[session]
+        offsets[session] = last_line
+        turn = turn_of(session, prompts, turns)
+        if turn:
+            turns[session] = turn
+        # Only this request's prompt belongs to its entry; earlier prompts in
+        # the same stretch were turns that changed nothing.
+        prompts = [p for p in prompts if not turn or p["time"] >= turn]
+        if turn:
+            cmds = [c for c in cmds if c["time"] >= turn]
+            ops = [o for o in ops if o["time"] >= turn]
+        e = None
+        for x in entries:
+            if x.get("session") == session and x.get("turn") == turn and turn:
+                e = x
+        if e is None and (ops or cmds):
+            e = turn_entry(entries, session, turn, tp, first_t or now())
+        if e is not None:
+            known = {p["time"] for p in e.get("prompts", [])}
+            e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
+            if first_t and parse_time(e["start"]) > first_t:
+                e["start"] = iso(first_t)
+            if ops or cmds:
+                tracked_now = set(git("ls-files", check=False).splitlines())
+                e["ops"] += [o for o in ops if os.path.relpath(o["path"], HOME) not in tracked_now]
+                e["commands"] += cmds
+                e["end"] = iso(max(last_t or now(), parse_time(e.get("end") or e["start"])))
+                e["dirty"] = True
+                if e["id"] not in touched:
+                    touched.append(e["id"])
+        save_json(os.path.join(DATA, "offsets.json"), offsets)
+        save_json(TURNS, turns)
+    save_entries(entries)
+    return touched
+
+
+def record(session, transcript, cwd=""):
+    with Lock():
+        return commit_and_attribute(f"Claude session {session}", session, transcript)
+
+
+def auto():
+    """Timer: record manual changes, unless a Claude session is busy."""
+    recent = [p for p in glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl"))
+              if dt.datetime.now().timestamp() - os.path.getmtime(p) < 600]
+    if recent and "--force" not in sys.argv:
+        return
+    with Lock():
+        touched = commit_and_attribute("Manual changes")
+    for eid in touched:
+        summarize(eid)
+
+
+# ---------------------------------------------------------------- items (what the panel shows)
+
+def diff_lines(a, b, path):
+    out = []
+    for l in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=2):
+        if l.startswith(("---", "+++")):
+            continue
+        t = "@" if l.startswith("@@") else (l[0] if l[:1] in "+-" else " ")
+        out.append(line(t, l if t == "@" else l[1:], path))
+    return out
+
+
+def cap(lines):
+    if len(lines) > MAX_LINES:
+        return lines[:MAX_LINES], len(lines) - MAX_LINES
+    return lines, 0
+
+
+def file_kind(path):
+    if path.endswith("packages.txt"):
+        return "package"
+    if "/plugins/" in path:
+        return "plugin"
+    if path.startswith("/etc") or "/state/etc/" in path:
+        return "system"
+    return "file"
+
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def entry_files(e):
+    """{file: [commits of this entry that changed it]}, in order. Older
+    entries have no per-commit file list and own whole commits."""
+    out = {}
+    fmap = e.get("files") or {}
+    for c in e.get("commits", []):
+        for f in fmap.get(c) or commit_files(c):
+            out.setdefault(f, []).append(c)
+    return out
+
+
+def parent_or_empty(c):
+    p = c + "^"
+    return p if git("rev-parse", "--verify", "-q", p, check=False).strip() else EMPTY_TREE
+
+
+def gitlink(rev, rel):
+    """The commit a path points at if it is an embedded git repository (a
+    plugin added with `omarchy plugin add`, say) at that revision, else None."""
+    if rev == EMPTY_TREE:
+        return None
+    out = git("ls-tree", rev, "--", rel, check=False).strip()
+    parts = out.split("\t")[0].split() if out else []
+    return parts[2] if len(parts) == 3 and parts[0] == "160000" else None
+
+
+def gitlink_lines(base, last, f):
+    """For an embedded repository: its old and new commit and what was
+    committed in between, instead of a file diff. None for ordinary files."""
+    a, b = gitlink(base, f), gitlink(last, f)
+    if not a and not b:
+        return None
+    lines = [line(" ", tr("gitlink.note"))]
+    if a:
+        lines.append(line("-", a[:12]))
+    if b:
+        lines.append(line("+", b[:12]))
+    if a and b:
+        r = subprocess.run(["git", "-C", os.path.join(HOME, f), "log", "--oneline", "-20", f"{a}..{b}"],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            lines += [line(" ", l) for l in r.stdout.splitlines()]
+    return lines
+
+
+def git_items(e, notes):
+    items = []
+    for f, shas in entry_files(e).items():
+        base, last = parent_or_empty(shas[0]), shas[-1]
+        status = git("diff", "--name-status", base, last, "--", f, check=False).strip()[:1]
+        raw = git("diff", "--no-color", "-U2", base, last, "--", f, check=False)
+        lines = []
+        in_hunk = False
+        for l in raw.splitlines():
+            if l.startswith("diff --git"):
+                in_hunk = False
+                continue
+            if l.startswith("@@"):
+                in_hunk = True
+            # Header lines only come before the first hunk: inside one, a
+            # removed "-- comment" line also starts with "---".
+            if not in_hunk:
+                continue
+            t = "@" if l.startswith("@@") else (l[0] if l[:1] in "+- " else " ")
+            lines.append(line(t, l if t == "@" else l[1:], f))
+        link = gitlink_lines(base, last, f)
+        if link is not None:
+            lines = link
+        if f.endswith("state/packages.txt"):
+            label, path = tr("packages"), "pacman"
+            lines = [l for l in lines if l["t"] in "+-"]
+        elif "/state/etc/" in "/" + f:
+            path = "/etc/" + f.split("state/etc/", 1)[1]
+            label = path
+        else:
+            path = "~/" + f
+            label = path
+        lines, more = cap(lines)
+        items.append({"key": f, "label": label, "path": path, "kind": file_kind(path),
+                      "status": {"A": tr("status.new"), "D": tr("status.deleted")}.get(status, tr("status.changed")),
+                      "new": status == "A",
+                      "note": notes.get(path, notes.get(f, "")), "lines": lines, "more": more})
+    return items
+
+
+def op_items(ops, notes):
+    by = {}
+    for o in ops:
+        by.setdefault(o["path"], []).append(o)
+    items = []
+    for p, os_ in by.items():
+        lines = []
+        status = tr("status.changed")
+        fresh = False
+        for o in os_:
+            if o["kind"] == "write":
+                if o is os_[0]:
+                    status = tr("status.new")
+                    fresh = True
+                lines.append(line("@", tr("op.written", o["time"][11:16])))
+                lines += [line("+", l, p) for l in o.get("new", "").splitlines()]
+            elif o["kind"] == "edit":
+                lines.append(line("@", tr("op.edited", o["time"][11:16])))
+                lines += diff_lines(o.get("old", ""), o.get("new", ""), p)[1:] if o.get("old") or o.get("new") else []
+            elif o["kind"] == "content":
+                status = o.get("status") or tr("status.new")
+                fresh = True
+                lines += [line("+", l, p) for l in o.get("new", "").splitlines()]
+            elif o["kind"] == "diff":
+                status = tr("status.changed")
+                lines += diff_lines(o.get("old", ""), o.get("new", ""), p)
+            elif o["kind"] == "note":
+                lines += [line(" ", l) for l in o.get("new", "").splitlines()]
+                status = o.get("status", "")
+        lines, more = cap(lines)
+        sp = short(p)
+        items.append({"key": p, "label": os_[0].get("label") or sp, "path": sp, "kind": os_[0].get("itemKind") or file_kind(p),
+                      "status": status, "new": fresh, "note": notes.get(sp, notes.get(p, "")), "lines": lines, "more": more})
+    return items
+
+
+def command_item(cmds):
+    if not cmds:
+        return []
+    lines = []
+    for c in cmds:
+        head = c["time"][11:16] + (" · " + c["why"] if c.get("why") else "")
+        lines.append(line("@", head))
+        body = c["cmd"].splitlines()
+        for l in body[:6]:
+            lines.append(line("$", l))
+        if len(body) > 6:
+            rest = len(body) - 6
+            lines.append(line(" ", tr("moreLines", rest, n=rest)))
+    lines, more = cap(lines)
+    return [{"key": "commands", "label": tr("commands"), "path": "", "kind": "command",
+             "status": f"{len(cmds)}×", "note": "", "lines": lines, "more": more}]
+
+
+def package_item(pk):
+    if not pk:
+        return []
+    lines = [line("+", p) for p in pk.get("added", [])] + [line("-", p) for p in pk.get("removed", [])]
+    return [{"key": "packages", "label": tr("packages"), "path": "pacman", "kind": "package",
+             "status": "",
+             "note": pk.get("note", ""), "lines": lines, "more": 0}]
+
+
+def entry_items(e):
+    notes = e.get("notes", {})
+    return git_items(e, notes) + op_items(e.get("ops", []), notes) + \
+        package_item(e.get("packages")) + command_item(e.get("commands", []))
+
+
+# ---------------------------------------------------------------- summaries
+
+def summaries_on():
+    return user_config().get("summaries") is True
+
+
+def summarizer():
+    """The command that writes summaries: the prompt is appended as its last
+    argument, and it must print a JSON object. None if it is not installed."""
+    cmd = user_config().get("summarizer")
+    if not (isinstance(cmd, list) and cmd and all(isinstance(x, str) and x for x in cmd)):
+        cmd = DEFAULT_SUMMARIZER
+    extra = [os.path.join(HOME, ".local/state/omarchy/agent-accounts/bin"), os.path.join(HOME, ".local/bin"), "/usr/bin"]
+    exe = shutil.which(os.path.expanduser(cmd[0]), path=os.pathsep.join(extra + [os.environ.get("PATH", "")]))
+    return [exe] + cmd[1:] if exe else None
+
+
+def plain_title(e):
+    """A title without a summarizer: the request that started it, else the files."""
+    for p in e.get("prompts", []):
+        text = mask_text(p.get("text", "")).strip()
+        if text:
+            return text[:70] + (" …" if len(text) > 70 else "")
+    files = [f for fs in (e.get("files") or {}).values() for f in fs] or \
+            [o["path"] for o in e.get("ops", [])]
+    return manual_title(_unique(files)) if files else tr("defaultTitle")
+
+
+def settle(eid, out=None):
+    """Store a summarizer's answer, or a plain title if there is none."""
+    with Lock():
+        entries = load_entries()
+        e = find_entry(entries, eid)
+        if not e or not e.get("auto", True):
+            return
+        out = out if isinstance(out, dict) else {}
+        if isinstance(out.get("title"), str) and out["title"].strip():
+            e["title"] = out["title"].strip()[:90]
+        elif not e.get("title"):
+            e["title"] = plain_title(e)
+        if isinstance(out.get("summary"), str):
+            e["summary"] = out["summary"].strip()[:600]
+        if isinstance(out.get("notes"), dict):
+            e["notes"] = {re.sub(r"\s*\([^)]*\)\s*$", "", str(k))[:200]: str(v)[:200] for k, v in list(out["notes"].items())[:40]}
+        e["dirty"] = False
+        save_entries(entries)
+
+
+def summarize(eid):
+    with Lock():
+        entries = load_entries()
+        e = find_entry(entries, eid)
+        if not e or not e.get("auto", True):
+            return
+        items = entry_items(e)
+    cmd = summarizer() if summaries_on() else None
+    if not cmd or not items:
+        settle(eid)
+        return
+    parts = []
+    if e.get("prompts"):
+        parts.append("WHAT THE USER ASKED FOR (in order):\n" + "\n".join("- " + mask_text(p["text"]) for p in e["prompts"][-12:]))
+    budget = 14000
+    for it in items:
+        body = "\n".join(f"{l['t']} {l['s']}" for l in it["lines"][:80])
+        chunk = f"\n### {it['label']} ({it['status']})\n{body}\n"
+        if len(chunk) > budget:
+            chunk = chunk[:budget]
+        budget -= len(chunk)
+        parts.append(chunk)
+        if budget <= 0:
+            break
+    who = "an AI coding agent on the user's behalf" if e["kind"] == "agent" else "the user by hand"
+    prompt = (
+        "You write entries for the personal change log of an Omarchy Linux desktop (Arch + Hyprland). "
+        "The changes below were made by " + who + ".\n"
+        "Answer ONLY with JSON, no code block:\n"
+        '{"title": "short statement, at most 60 characters, the result rather than the activity", '
+        '"summary": "1-3 short sentences: what is different now and why", '
+        '"notes": {"<label exactly as above>": "one line: what was changed in this file"}}\n'
+        'Write title, summary and notes in the language with the code "' + language() + '". '
+        "Never mention passwords or tokens.\n\n" + "\n".join(parts))
+    out = None
+    try:
+        r = subprocess.run(cmd + [prompt], capture_output=True, text=True, timeout=180, cwd=DATA,
+                           env={**os.environ, CHILD_ENV: "1"})
+        m = re.search(r"\{.*\}", r.stdout, re.S)
+        if m:
+            out = json.loads(m.group(0))
+    except Exception:
+        out = None
+    settle(eid, out)
+
+
+# ---------------------------------------------------------------- baseline ("vs. original")
+
+def install_time():
+    cfg = load_json(CONFIG, {})
+    if cfg.get("install"):
+        return parse_time(cfg["install"])
+    d = os.path.join(HOME, ".config/omarchy/hooks")
+    t = dt.datetime.fromtimestamp(min(os.path.getmtime(os.path.join(d, x)) for x in os.listdir(d))).astimezone() \
+        if os.path.isdir(d) and os.listdir(d) else now()
+    cfg["install"] = iso(t)
+    save_json(CONFIG, cfg)
+    return t
+
+
+def read_text(p):
+    try:
+        if os.path.getsize(p) > MAX_FILE_BYTES:
+            return None
+        with open(p, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def item_from_text(key, label, path, kind, status, text, note=""):
+    lines, more = cap([line("+", l, path) for l in text.splitlines()])
+    return {"key": key, "label": label, "path": short(path), "kind": kind, "status": status,
+            "note": note, "lines": lines, "more": more}
+
+
+def baseline():
+    groups = []
+    inst = install_time()
+    # 1. Omarchy's own config files that were changed.
+    defaults = os.path.join(OMARCHY, "config")
+    items = []
+    for dp, dns, fns in os.walk(defaults):
+        for n in sorted(fns):
+            src = os.path.join(dp, n)
+            rel = os.path.relpath(src, defaults)
+            dst = os.path.join(HOME, ".config", rel)
+            a, b = read_text(src), read_text(dst)
+            if a is None or b is None or a == b:
+                continue
+            lines, more = cap(diff_lines(a, b, dst))
+            items.append({"key": "base:" + rel, "label": "~/.config/" + rel, "path": short(dst), "kind": file_kind(dst),
+                          "status": tr("status.changed"), "note": "", "lines": lines, "more": more})
+    groups.append({"id": "config", "title": tr("group.config"), "icon": "file", "items": items})
+    # 2. Own plugins.
+    items = []
+    pdir = os.path.join(HOME, ".config/omarchy/plugins")
+    for n in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []:
+        p = os.path.join(pdir, n)
+        man = load_json(os.path.join(p, "manifest.json"), {})
+        lines = []
+        if os.path.islink(p):
+            lines.append(line(" ", tr("link", short(os.path.realpath(p)))))
+        if man.get("description"):
+            lines.append(line(" ", man["description"]))
+        if isinstance(man.get("omarchy"), dict) and man["omarchy"].get("clonedFrom"):
+            lines.append(line(" ", tr("clonedFrom", man["omarchy"]["clonedFrom"])))
+        for dp, dns, fns in os.walk(p):
+            dns[:] = sorted(d for d in dns if d not in (".git", "__pycache__"))
+            for fn in sorted(fns):
+                fp = os.path.join(dp, fn)
+                t = read_text(fp)
+                cnt = tr("lines", len(t.splitlines()), n=len(t.splitlines())) if t is not None else tr("binary")
+                lines.append(line("+", f"{os.path.relpath(fp, p)}  ({cnt})"))
+        items.append({"key": "plugin:" + n, "label": man.get("name") or n, "path": short(p), "kind": "plugin",
+                      "status": n, "note": "", "lines": lines, "more": 0})
+    groups.append({"id": "plugins", "title": tr("group.plugins"), "icon": "plugin", "items": items})
+    # 3. Own scripts and hooks.
+    items = []
+    for d in [os.path.join(HOME, ".local/bin")] + sorted(glob.glob(os.path.join(HOME, ".config/omarchy/hooks/*.d"))):
+        for fp in sorted(glob.glob(os.path.join(d, "*"))):
+            if fp.endswith(".sample") or os.path.isdir(fp):
+                continue
+            if os.path.islink(fp):
+                items.append({"key": "bin:" + fp, "label": short(fp), "path": short(fp), "kind": "script", "status": tr("status.link"),
+                              "note": "", "lines": [line(" ", "→ " + short(os.path.realpath(fp)))], "more": 0})
+                continue
+            t = read_text(fp)
+            if t is None:
+                continue
+            items.append(item_from_text("bin:" + fp, short(fp), fp, "script", tr("status.ownScript"), t))
+    groups.append({"id": "scripts", "title": tr("group.scripts"), "icon": "script", "items": items})
+    # 4. System files changed after the install.
+    items = []
+    for root in ETC_ROOTS:
+        cands = [root] if os.path.isfile(root) else [os.path.join(dp, n) for dp, _, fns in os.walk(root) for n in fns] if os.path.isdir(root) else []
+        for fp in sorted(cands):
+            try:
+                if os.path.islink(fp) or dt.datetime.fromtimestamp(os.path.getmtime(fp)).astimezone() <= inst + dt.timedelta(hours=1):
+                    continue
+            except OSError:
+                continue
+            t = read_text(fp)
+            if t is not None:
+                when = dt.datetime.fromtimestamp(os.path.getmtime(fp)).strftime(tr("format.datetime"))
+                items.append(item_from_text("etc:" + fp, fp, fp, "system", tr("status.changedAt", when), t))
+    groups.append({"id": "etc", "title": tr("group.etc"), "icon": "system", "items": items})
+    # 5. Packages installed after the install.
+    explicit = set()
+    try:
+        explicit = set(subprocess.run(["pacman", "-Qqe"], capture_output=True, text=True, timeout=30).stdout.split())
+    except Exception:
+        pass
+    added, deps = {}, 0
+    for l in open("/var/log/pacman.log", errors="replace") if os.path.exists("/var/log/pacman.log") else []:
+        m = re.match(r"\[([^\]]+)\] \[ALPM\] (installed|removed) (\S+) \(([^)]+)\)", l)
+        if not m:
+            continue
+        try:
+            t = parse_time(m.group(1))
+        except ValueError:
+            continue
+        if t <= inst + dt.timedelta(hours=1):
+            continue
+        if m.group(2) == "installed":
+            if m.group(3) in explicit:
+                added[m.group(3)] = (t, m.group(4))
+            else:
+                deps += 1
+        else:
+            added.pop(m.group(3), None)
+    lines = [line("+", f"{n}  {v}  · {t.strftime(tr('format.datetime'))}") for n, (t, v) in sorted(added.items(), key=lambda x: x[1][0])]
+    if deps:
+        lines.append(line(" ", tr("dependencies", deps, n=deps)))
+    groups.append({"id": "packages", "title": tr("group.packages"), "icon": "package",
+                   "items": [{"key": "pk", "label": tr("programs", len(added), n=len(added)), "path": "pacman", "kind": "package",
+                              "status": "", "note": "", "lines": lines, "more": 0}] if added else []})
+    # 6. Further settings.
+    items = []
+    for p in SETTINGS:
+        full = os.path.join(HOME, p)
+        for fp in sorted(glob.glob(os.path.join(full, "*"))) if os.path.isdir(full) else [full]:
+            t = read_text(fp) if os.path.isfile(fp) else None
+            if t and t.strip():
+                items.append(item_from_text("set:" + fp, short(fp), fp, file_kind(fp), tr("status.ownSetting"), t))
+    groups.append({"id": "settings", "title": tr("group.settings"), "icon": "settings", "items": items})
+    return [g for g in groups if g["items"]], inst
+
+
+
+# ---------------------------------------------------------------- undo
+
+def git_blob(rev, rel):
+    """(bytes, mode) of a path at a revision, or (None, None) if absent."""
+    r = subprocess.run(["git", "--git-dir", GITDIR, "ls-tree", rev, "--", rel], capture_output=True, text=True, cwd=HOME)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, None
+    mode, _, sha = r.stdout.split("\t")[0].split()
+    if mode == "160000":
+        return sha.encode(), mode
+    data = subprocess.run(["git", "--git-dir", GITDIR, "cat-file", "-p", sha], capture_output=True, cwd=HOME).stdout
+    return data, mode
+
+
+def current_bytes(full):
+    if os.path.islink(full):
+        return os.readlink(full).encode()
+    if os.path.isfile(full):
+        with open(full, "rb") as f:
+            return f.read()
+    return None
+
+
+def undo_plan(e):
+    """What undoing an entry would do: [{path, action, before, mode}] and [{path, reason}]."""
+    actions, skipped = [], []
+    mine = set(e.get("commits", []))
+    for f, shas in entry_files(e).items():
+        root = False
+        if f.startswith(STATE_REL + "/"):
+            if f.endswith("packages.txt"):
+                skipped.append({"path": tr("packages"), "reason": tr("skip.packages")})
+                continue
+            full = "/etc/" + f.split("state/etc/", 1)[-1]
+            if ".." in full.split("/") or not os.access(full if os.path.exists(full) else os.path.dirname(full), os.R_OK):
+                skipped.append({"path": full, "reason": tr("skip.unreadable")})
+                continue
+            root = True
+        base = parent_or_empty(shas[0])
+        after, after_mode = git_blob(shas[-1], f)
+        before, mode = git_blob(base, f) if base != EMPTY_TREE else (None, None)
+        full = full if root else os.path.join(HOME, f)
+        if "160000" in (mode, after_mode):
+            skipped.append({"path": "~/" + f, "reason": tr("skip.gitManaged")})
+            continue
+        between = set(git("rev-list", f"{shas[0]}^..{shas[-1]}", "--", f, check=False).split()) if base != EMPTY_TREE else set()
+        shown = full if root else "~/" + f
+        if between - mine:
+            skipped.append({"path": shown, "reason": tr("skip.between")})
+            continue
+        if current_bytes(full) != after:
+            skipped.append({"path": shown, "reason": tr("skip.changedSince")})
+            continue
+        if before == after:
+            continue
+        actions.append({"path": full, "action": "delete" if before is None else "restore",
+                        "before": before, "mode": mode, "root": root})
+    # Entries from before the recording began only know the state at import
+    # time, not the exact state after them: never undo from those.
+    for o in e.get("ops", []):
+        if o["kind"] == "note":
+            continue
+        full = os.path.expanduser(o["path"])
+        skipped.append({"path": short(full), "reason": tr("skip.preRecording")})
+    if e.get("packages"):
+        skipped.append({"path": tr("packages"), "reason": tr("skip.packages")})
+    if e.get("commands"):
+        skipped.append({"path": tr("commandsShort"), "reason": tr("skip.commands")})
+    seen, uniq = set(), []
+    for x in skipped:
+        k = (x["path"], x["reason"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(x)
+    return actions, uniq
+
+
+def apply_action(a):
+    full = a["path"]
+    if a["action"] == "delete":
+        if os.path.islink(full) or os.path.isfile(full):
+            os.remove(full)
+        d = os.path.dirname(full)
+        stop = {HOME, os.path.join(HOME, ".config"), os.path.join(HOME, ".config/omarchy/plugins"), os.path.join(HOME, ".local/bin")}
+        while d not in stop and d.startswith(HOME) and os.path.isdir(d) and not os.listdir(d):
+            os.rmdir(d)
+            d = os.path.dirname(d)
+        return
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    if a.get("mode") == "120000":
+        if os.path.lexists(full):
+            os.remove(full)
+        os.symlink(a["before"].decode(), full)
+        return
+    tmp = full + ".omarchy-undo.tmp"
+    with open(tmp, "wb") as f:
+        f.write(a["before"])
+    if a.get("mode") == "100755" or (os.path.exists(full) and os.access(full, os.X_OK)):
+        os.chmod(tmp, 0o755)
+    elif os.path.exists(full):
+        os.chmod(tmp, os.stat(full).st_mode & 0o777)
+    os.replace(tmp, full)
+
+
+# Runs as root through pkexec: a fixed script, file names only as arguments.
+# Arguments come in fours: action (restore|delete), mode, source, target.
+ROOT_SCRIPT = ('set -eu; while [ "$#" -ge 4 ]; do a=$1; m=$2; s=$3; d=$4; shift 4; '
+               'case "$d" in /etc/*) ;; *) echo "refused: $d" >&2; exit 3;; esac; '
+               'case "$d" in */../*) echo "refused: $d" >&2; exit 3;; esac; '
+               'if [ "$a" = restore ]; then install -D -m "$m" -o root -g root -- "$s" "$d"; '
+               'elif [ "$a" = delete ]; then rm -f -- "$d"; fi; done')
+
+
+def run_root(actions):
+    """Apply /etc actions with one pkexec prompt. Returns (ok, error)."""
+    tmp = os.path.join(DATA, "undo-tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, mode=0o755)
+    args = []
+    for i, a in enumerate(actions):
+        src = os.path.join(tmp, str(i))
+        with open(src, "wb") as f:
+            f.write(a["before"] or b"")
+        os.chmod(src, 0o644)
+        try:
+            mode = "%o" % (os.stat(a["path"]).st_mode & 0o777)
+        except OSError:
+            mode = "644"
+        args += [a["action"], mode, src, a["path"]]
+    cmd = ["/usr/bin/sh", "-c", ROOT_SCRIPT, "omarchy-changes"] + args
+    n = len(actions)
+    reason = tr("root.reason", n, n=n)
+    subprocess.run(["omarchy-shell", "-q", "omarchy.polkit", "expect", " ".join(cmd), reason],
+                   capture_output=True, timeout=10)
+    try:
+        r = subprocess.run(["pkexec"] + cmd, capture_output=True, text=True, timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, tr("error.noPassword")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if r.returncode in (126, 127):
+        return False, tr("error.cancelled")
+    if r.returncode != 0:
+        return False, tr("error.rootFailed", r.stderr.strip()[:160] or str(r.returncode))
+    return True, ""
+
+
+def notify(title, body):
+    try:
+        subprocess.Popen(["omarchy-notification-send", "-g", "\U000F054C", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def undo_title(title):
+    """Undoing flips between the two prefixes; anything else gets "Undone"."""
+    undone, restored = tr("title.undone", "").rstrip() + " ", tr("title.restored", "").rstrip() + " "
+    for old, new in ((undone, restored), (restored, undone)):
+        if title.startswith(old):
+            return new + title[len(old):]
+    return undone + title
+
+
+def undo(eid, dry):
+    with Lock():
+        entries = load_entries()
+        e = find_entry(entries, eid)
+        if not e:
+            return {"ok": False, "error": tr("error.notFound")}
+        if e.get("undone") and not dry:
+            return {"ok": False, "error": tr("error.alreadyUndone")}
+        actions, skipped = undo_plan(e)
+        plan = {"ok": True, "id": eid, "title": e.get("title", ""),
+                "restore": [{"path": short(a["path"]), "action": a["action"], "root": a.get("root", False)} for a in actions],
+                "skipped": skipped}
+        if dry or not actions:
+            if not dry:
+                plan["ok"] = False
+                plan["error"] = tr("error.nothing")
+            return plan
+        pending = commit_and_attribute(f"Before undo: {eid}")
+        entries = load_entries()
+        e = find_entry(entries, eid)
+        done, failed = [], []
+        root_actions = [a for a in actions if a.get("root")]
+        if root_actions:
+            # System files first: if the password prompt is cancelled,
+            # nothing at all is changed.
+            ok, err = run_root(root_actions)
+            if not ok:
+                plan.update({"ok": False, "error": err, "pending": pending})
+                return plan
+            done += [{"path": a["path"], "action": a["action"], "root": True} for a in root_actions]
+        for a in [a for a in actions if not a.get("root")]:
+            try:
+                apply_action(a)
+                done.append({"path": short(a["path"]), "action": a["action"]})
+            except OSError as err:
+                failed.append({"path": short(a["path"]), "reason": str(err)[:120]})
+        sha = snapshot(f"Undo: {eid}")
+        t = now()
+        nid = "undo-" + (sha or "none")[:10] + "-" + t.strftime("%H%M%S")
+        restored = ", ".join(os.path.basename(d["path"]) for d in done[:4]) + (" …" if len(done) > 4 else "")
+        entries.append({"id": nid, "kind": "manual", "undoes": eid, "start": iso(t), "end": iso(t),
+                        "title": undo_title(e.get("title") or eid),
+                        "summary": tr("undo.summary", restored) + (" " + tr("undo.skipped", len(skipped)) if skipped else ""),
+                        "auto": False, "commits": [sha] if sha else [], "files": {sha: commit_files(sha)} if sha else {},
+                        "prompts": [], "commands": [], "ops": [], "notes": {}})
+        e["undone"] = iso(t)
+        e["undone_by"] = nid
+        for x in entries:
+            if x["id"] == e.get("undoes"):
+                x.pop("undone", None)
+                x.pop("undone_by", None)
+        save_entries(entries)
+        plan.update({"restore": done, "failed": failed, "entry": nid, "pending": pending,
+                     "note": tr("undo.reboot") if root_actions else ""})
+        notify(tr("notify.title"), tr("notify.body", len(done), (e.get("title") or eid)[:80], n=len(done)))
+        return plan
+
+
+# ---------------------------------------------------------------- output
+
+def count_lines(items):
+    for it in items:
+        if it.get("kind") == "command":
+            continue
+        it["add"] = sum(1 for l in it["lines"] if l["t"] == "+") + (it.get("more", 0) if it.get("new") else 0)
+        it["del"] = sum(1 for l in it["lines"] if l["t"] == "-")
+    return items
+
+
+def build():
+    st = status()
+    if not st["ready"]:
+        # Nothing is recorded yet: the panel offers to set it up.
+        return {"generated": iso(now()), "install": "", "entries": [], "baseline": [], "setup": st,
+                "stats": {"entries": 0, "files": 0, "agent": 0, "manual": 0}}
+    entries = load_entries()
+    out = []
+    for e in entries:
+        items = count_lines(entry_items(e))
+        out.append({"id": e["id"], "kind": e.get("kind", "agent"), "start": e.get("start", ""), "end": e.get("end", ""),
+                    "title": e.get("title") or tr("defaultTitle"), "summary": e.get("summary", ""),
+                    "pending": bool(e.get("dirty")) and e.get("auto", True),
+                    "undone": e.get("undone", ""), "undoes": e.get("undoes", ""),
+                    "undoable": bool(e.get("commits")),
+                    "prompts": [mask_text(p["text"])[:300] for p in e.get("prompts", [])[:3]],
+                    "items": items})
+    out.sort(key=lambda x: x["start"], reverse=True)
+    by_session = {}
+    for e in entries:
+        if e.get("session"):
+            by_session.setdefault(e["session"], []).append(e["id"])
+    order = {}
+    for sid, ids in by_session.items():
+        ids.sort(key=lambda i: find_entry(entries, i).get("start", ""))
+        for n, i in enumerate(ids, 1):
+            order[i] = (n, len(ids))
+    for e in out:
+        n, total = order.get(e["id"], (0, 0))
+        e["step"] = n if total > 1 else 0
+        e["steps"] = total if total > 1 else 0
+    groups, inst = baseline()
+    for g in groups:
+        count_lines(g["items"])
+    nfiles = len({i["path"] for e in out for i in e["items"] if i["kind"] not in ("command", "package")})
+    return {"generated": iso(now()), "install": iso(inst), "entries": out, "baseline": groups, "setup": st,
+            "stats": {"entries": len(out), "files": nfiles,
+                      "agent": sum(1 for e in out if e["kind"] == "agent"),
+                      "manual": sum(1 for e in out if e["kind"] == "manual")}}
+
+
+def seed(path):
+    spec = load_json(path, [])
+    with Lock():
+        entries = load_entries()
+        for s in spec:
+            e = {"id": s["id"], "kind": s.get("kind", "agent"), "start": s["start"], "end": s.get("end", s["start"]),
+                 "title": s["title"], "summary": s.get("summary", ""), "auto": False, "commits": [],
+                 "prompts": [], "commands": [], "ops": [], "notes": s.get("notes", {}), "packages": s.get("packages")}
+            if s.get("session"):
+                tp = glob.glob(os.path.join(HOME, ".claude/projects/*", s["session"] + ".jsonl"))
+                if tp:
+                    win = (parse_time(s["window"][0]), parse_time(s["window"][1])) if s.get("window") else None
+                    prompts, cmds, ops, _, _, _ = read_transcript(tp[0], 0, win)
+                    e["prompts"], e["commands"], e["ops"] = prompts, cmds, ops
+                    e["session"], e["transcript"] = s["session"], tp[0]
+                    if s.get("live"):
+                        offs = load_json(os.path.join(DATA, "offsets.json"), {})
+                        offs[s["session"]] = sum(1 for _ in open(tp[0]))
+                        save_json(os.path.join(DATA, "offsets.json"), offs)
+            for x in s.get("files", []):
+                fp = os.path.expanduser(x["path"])
+                if "before" in x:
+                    old = read_text(os.path.expanduser(x["before"])) if x["before"] else ""
+                    new = read_text(fp) or ""
+                    e["ops"].insert(0, {"time": e["start"], "path": fp, "kind": "diff", "old": old or "", "new": new, "label": x.get("label")})
+                elif "text" in x:
+                    e["ops"].append({"time": e["start"], "path": fp, "kind": "note", "new": x["text"], "label": x.get("label"),
+                                     "status": x.get("status", ""), "itemKind": x.get("kind")})
+                else:
+                    e["ops"].insert(0, {"time": e["start"], "path": fp, "kind": "content", "new": read_text(fp) or "",
+                                        "label": x.get("label"), "status": x.get("status", "neu")})
+            if s.get("drop_ops"):
+                e["ops"] = [o for o in e["ops"] if not any(d in o["path"] for d in s["drop_ops"])]
+            if s.get("drop_commands"):
+                e["commands"] = []
+            old = find_entry(entries, s["id"])
+            if old:
+                entries.remove(old)
+            entries.append(e)
+        save_entries(entries)
+
+
+# ---------------------------------------------------------------- setup
+
+HOOK_MARK = "omarchy-changes hook"
+SERVICE = """[Unit]
+Description=Record manual Omarchy config changes (omarchy-changes)
+
+[Service]
+Type=oneshot
+ExecStart={exe} auto
+Nice=10
+"""
+TIMER = """[Unit]
+Description=Record manual Omarchy config changes every 15 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def hook_installed():
+    hooks = load_json(CLAUDE_SETTINGS, {}).get("hooks")
+    stop = hooks.get("Stop") if isinstance(hooks, dict) else None
+    return any(HOOK_MARK in str(h.get("command", ""))
+               for g in (stop if isinstance(stop, list) else []) if isinstance(g, dict)
+               for h in (g.get("hooks") or []) if isinstance(h, dict))
+
+
+def set_hook(on):
+    """Add or remove the Stop hook in Claude Code's settings; other hooks stay."""
+    if on == hook_installed():
+        return
+    settings = load_json(CLAUDE_SETTINGS, None)
+    if settings is None:
+        if os.path.exists(CLAUDE_SETTINGS) or not on:
+            return  # unreadable settings are left alone
+        settings = {}
+    if not isinstance(settings, dict):
+        return
+    hooks = settings.setdefault("hooks", {})
+    stop = hooks.setdefault("Stop", [])
+    if not isinstance(hooks, dict) or not isinstance(stop, list):
+        return
+    if on:
+        stop.append({"hooks": [{"type": "command", "command": shlex.quote(SELF) + " hook", "timeout": 10}]})
+    else:
+        for g in stop:
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                g["hooks"] = [h for h in g["hooks"] if not (isinstance(h, dict) and HOOK_MARK in str(h.get("command", "")))]
+        hooks["Stop"] = [g for g in stop if not (isinstance(g, dict) and g.get("hooks") == [])]
+        if not hooks["Stop"]:
+            del hooks["Stop"]
+        if not hooks:
+            del settings["hooks"]
+    os.makedirs(os.path.dirname(CLAUDE_SETTINGS), exist_ok=True)
+    tmp = CLAUDE_SETTINGS + ".omarchy-changes.tmp"
+    with open(tmp, "w") as f:
+        json.dump(settings, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, CLAUDE_SETTINGS)
+
+
+def set_user_config(key, value):
+    c = user_config()
+    c[key] = value
+    os.makedirs(os.path.dirname(USER_CONFIG), exist_ok=True)
+    tmp = USER_CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(c, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, USER_CONFIG)
+
+
+def status():
+    r = systemctl("is-enabled", "omarchy-changes.timer")
+    return {"ready": os.path.isdir(GITDIR),
+            "timer": bool(r and r.stdout.strip() == "enabled"),
+            "hook": hook_installed(),
+            "claude": os.path.isdir(os.path.dirname(CLAUDE_SETTINGS)),
+            "summaries": summaries_on(),
+            "summarizer": bool(summarizer()),
+            "language": language(),
+            "data": short(DATA), "config": short(USER_CONFIG)}
+
+
+def setup(args):
+    """Start recording. Safe to run again: it only adds what is missing."""
+    fresh = not os.path.isdir(GITDIR)
+    if fresh:
+        with Lock():
+            install_time()
+            snapshot("Baseline")
+    # A command on PATH, for the terminal and for agents.
+    os.makedirs(os.path.dirname(BIN_LINK), exist_ok=True)
+    if os.path.islink(BIN_LINK) and os.path.realpath(BIN_LINK) != SELF:
+        os.remove(BIN_LINK)
+    if not os.path.lexists(BIN_LINK):
+        os.symlink(SELF, BIN_LINK)
+    elif os.path.realpath(BIN_LINK) != SELF:
+        print(f"note: {short(BIN_LINK)} is another file and was left alone", file=sys.stderr)
+    if "--no-timer" not in args:
+        os.makedirs(UNIT_DIR, exist_ok=True)
+        with open(os.path.join(UNIT_DIR, "omarchy-changes.service"), "w") as f:
+            f.write(SERVICE.format(exe='"' + SELF.replace("%", "%%").replace('"', '\\"') + '"'))
+        with open(os.path.join(UNIT_DIR, "omarchy-changes.timer"), "w") as f:
+            f.write(TIMER)
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", "omarchy-changes.timer")
+    want_hook = False if "--no-claude-hook" in args else \
+        True if "--claude-hook" in args else os.path.isdir(os.path.dirname(CLAUDE_SETTINGS))
+    if want_hook:
+        set_hook(True)
+    if "--summaries" in args:
+        i = args.index("--summaries")
+        value = args[i + 1] if i + 1 < len(args) else ""
+        if value not in ("on", "off"):
+            print("--summaries takes on or off", file=sys.stderr)
+            sys.exit(2)
+        set_user_config("summaries", value == "on")
+    if fresh:
+        # The setup itself (units, hook, link) is not a change worth an entry.
+        with Lock():
+            snapshot("Setup")
+    return status()
+
+
+def uninstall(args):
+    systemctl("disable", "--now", "omarchy-changes.timer")
+    for n in ("omarchy-changes.service", "omarchy-changes.timer"):
+        try:
+            os.remove(os.path.join(UNIT_DIR, n))
+        except OSError:
+            pass
+    systemctl("daemon-reload")
+    set_hook(False)
+    if os.path.islink(BIN_LINK) and os.path.realpath(BIN_LINK) == SELF:
+        os.remove(BIN_LINK)
+    if "--purge" in args:
+        shutil.rmtree(DATA, ignore_errors=True)
+    return status()
+
+
+def main():
+    global LANG
+    a = sys.argv[1:]
+    if "--lang" in a:
+        i = a.index("--lang")
+        code = a[i + 1] if i + 1 < len(a) else ""
+        if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", code):
+            LANG = code
+        del a[i:i + 2]
+    a = a or ["list"]
+    cmd = a[0]
+    if os.environ.get(CHILD_ENV) and cmd in ("hook", "record", "auto"):
+        return
+    if cmd in ("hook", "record", "auto") and not os.path.isdir(GITDIR):
+        return  # not set up: the hook and the timer stay silent
+    if cmd == "setup":
+        json.dump(setup(a[1:]), sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif cmd == "status":
+        json.dump(status(), sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif cmd == "uninstall":
+        json.dump(uninstall(a[1:]), sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif cmd == "init":
+        with Lock():
+            install_time()
+            sha = snapshot("Baseline")
+            print("baseline:", sha or "unchanged")
+    elif cmd == "snapshot":
+        with Lock():
+            print(snapshot(" ".join(a[1:]) or "Snapshot") or "unchanged")
+    elif cmd == "auto":
+        auto()
+    elif cmd == "hook":
+        try:
+            data = json.load(sys.stdin)
+        except ValueError:
+            return
+        sid, tp = data.get("session_id"), data.get("transcript_path")
+        if not sid or not tp:
+            return
+        log = open(os.path.join(DATA, "hook.log"), "a") if os.path.isdir(DATA) else subprocess.DEVNULL
+        subprocess.Popen([sys.executable, SELF, "record", sid, tp],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    elif cmd == "record":
+        for eid in record(a[1], a[2]):
+            summarize(eid)
+    elif cmd == "summarize":
+        summarize(a[1])
+    elif cmd == "seed":
+        seed(a[1])
+    elif cmd == "json":
+        json.dump(build(), sys.stdout, ensure_ascii=False)
+    elif cmd == "checkpoint":
+        # Record everything pending as one entry of its own, titled by hand.
+        with Lock():
+            sha = snapshot("Checkpoint")
+            if not sha:
+                print("unchanged")
+                return
+            entries = load_entries()
+            t = now()
+            e = new_entry(entries, "manual-" + sha[:10], "manual", t, auto=False,
+                          title=" ".join(a[1:]) or manual_title(commit_files(sha)))
+            e["commits"].append(sha)
+            e["files"][sha] = commit_files(sha)
+            save_entries(entries)
+            print(e["id"])
+    elif cmd == "undo":
+        if len(a) < 2:
+            print(__doc__)
+            sys.exit(2)
+        if not os.path.isdir(GITDIR):
+            json.dump({"ok": False, "error": tr("error.notFound")}, sys.stdout, ensure_ascii=False)
+            sys.exit(1)
+        res = undo(a[1], "--dry-run" in a)
+        json.dump({k: v for k, v in res.items() if k != "pending"}, sys.stdout, ensure_ascii=False)
+        sys.stdout.flush()
+        for pid in res.get("pending", []):
+            summarize(pid)
+        sys.exit(0 if res.get("ok") else 1)
+    elif cmd == "list":
+        for e in sorted(load_entries(), key=lambda x: x.get("start", "")):
+            print(f"{e.get('start', '')[:16].replace('T', ' ')}  [{e.get('kind')}]  {e.get('title')}")
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

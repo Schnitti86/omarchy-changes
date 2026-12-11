@@ -1,0 +1,374 @@
+import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// One entry of the history, drawn on a timeline: time on the left, a dot in
+// the colour of who made the change on the rail, the short statement on the
+// right. Expanded it becomes a card with a meta line (who, when, how much),
+// the summary, the request that started it and the changed things.
+Item {
+  id: card
+
+  property var entry: ({})
+  property bool expanded: false
+  property bool fresh: false
+  property bool lastInDay: false
+  property bool hasCursor: false
+
+  Component.onCompleted: if (panel) panel.registerCard(entry.id, card)
+  Component.onDestruction: if (panel) panel.unregisterCard(entry.id, card)
+  property int level: 1
+  property var panel: null
+  property var catalog: null
+
+  signal toggled()
+
+  readonly property int timeWidth: Style.space(46)
+  readonly property int railWidth: Style.space(26)
+  readonly property int contentX: timeWidth + railWidth
+  readonly property color kindColor: entry.kind === "agent" ? Commons.Color.accent
+                                   : entry.kind === "manual" ? Commons.Color.warning
+                                   : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.6)
+  readonly property int fileCount: {
+    var n = 0
+    var items = entry.items || []
+    for (var i = 0; i < items.length; i++) if (items[i].kind !== "command") n++
+    return n
+  }
+
+  implicitHeight: column.implicitHeight + Style.space(14)
+
+  readonly property var plan: panel && panel.undoPlan && panel.undoPlan.id === entry.id ? panel.undoPlan : null
+  readonly property var result: panel && panel.undoResult && panel.undoResult.id === entry.id ? panel.undoResult : null
+  readonly property bool needsPassword: {
+    var r = plan ? plan.restore || [] : []
+    for (var i = 0; i < r.length; i++) if (r[i].root) return true
+    return false
+  }
+
+  function kindIcon(k) {
+    if (entry.undoes) return "\u{F054C}"
+    if (k === "agent") return "\u{F167A}"
+    if (k === "manual") return "\u{F06BC}"
+    return "\u{F08BB}"
+  }
+
+  function timeText(iso) {
+    var d = new Date(iso)
+    if (isNaN(d.getTime())) return ""
+    return d.toLocaleTimeString(Qt.locale(Commons.I18n.formatLocale), "HH:mm")
+  }
+
+  function metaText() {
+    if (!catalog) return ""
+    var parts = [catalog.t("kind." + (entry.kind || "system"))]
+    if ((entry.steps || 0) > 1) parts.push(catalog.t("step").arg(Commons.I18n.formatNumber(entry.step)).arg(Commons.I18n.formatNumber(entry.steps)))
+    var a = timeText(entry.start), b = timeText(entry.end)
+    parts.push(b && b !== a ? a + "–" + b : a)
+    if (fileCount > 0) parts.push(catalog.tn("files", fileCount).arg(Commons.I18n.formatNumber(fileCount)))
+    return parts.join("  ·  ")
+  }
+
+  // ---- Timeline rail: a line through the day, a dot per entry.
+  Rectangle {
+    x: card.timeWidth + card.railWidth / 2 - width / 2
+    y: Style.space(14)
+    width: Style.space(2)
+    height: card.lastInDay ? 0 : card.height - Style.space(6)
+    color: Commons.Color.popups.text
+    opacity: 0.12
+  }
+  Rectangle {
+    id: dot
+    x: card.timeWidth + card.railWidth / 2 - width / 2
+    y: Style.space(4)
+    width: Style.space(18)
+    height: width
+    radius: width / 2
+    color: Commons.Color.popups.background
+    border.width: Style.space(2)
+    border.color: card.kindColor
+    Txt {
+      anchors.centerIn: parent
+      text: card.kindIcon(card.entry.kind)
+      color: card.kindColor
+      font.pixelSize: Style.font.caption
+    }
+  }
+
+  // ---- Card background when open, hover when closed.
+  Rectangle {
+    x: card.contentX - Style.space(8)
+    width: card.width - x
+    height: column.implicitHeight + Style.space(8)
+    radius: Style.space(8)
+    color: Commons.Color.popups.text
+    opacity: card.expanded ? 0.045 : (headHover.containsMouse || card.hasCursor ? 0.06 : 0)
+  }
+  // The keyboard cursor: a thin accent frame around the card.
+  Rectangle {
+    visible: card.hasCursor
+    x: card.contentX - Style.space(8)
+    width: card.width - x
+    height: column.implicitHeight + Style.space(8)
+    radius: Style.space(8)
+    color: "transparent"
+    border.width: Style.space(1)
+    border.color: Commons.Color.accent
+    opacity: 0.55
+  }
+
+  Txt {
+    width: card.timeWidth
+    y: Style.space(5)
+    text: card.timeText(card.entry.start)
+    dim: 1.8
+    font.pixelSize: Style.font.bodySmall
+  }
+
+  Column {
+    id: column
+    x: card.contentX
+    y: Style.space(4)
+    width: card.width - x - Style.space(8)
+    spacing: Style.space(7)
+
+    // Header: the short statement.
+    Item {
+      width: parent.width
+      height: Math.max(title.implicitHeight, Style.space(20))
+
+      MouseArea {
+        id: headHover
+        anchors.fill: parent
+        anchors.margins: -Style.space(4)
+        cursorShape: Qt.PointingHandCursor
+        hoverEnabled: true
+        onClicked: card.toggled()
+      }
+
+      Txt {
+        id: title
+        anchors.left: parent.left
+        anchors.right: badges.left
+        anchors.rightMargin: Style.space(8)
+        text: card.entry.title || ""
+        wrapMode: Text.Wrap
+        font.pixelSize: Style.font.subtitle
+        font.bold: card.expanded
+      }
+      Row {
+        id: badges
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.topMargin: Style.space(2)
+        spacing: Style.space(8)
+
+        Rectangle {
+          visible: card.fresh
+          width: freshText.implicitWidth + Style.space(10)
+          height: freshText.implicitHeight + Style.space(2)
+          radius: height / 2
+          color: Commons.Color.accent
+          Txt {
+            id: freshText
+            anchors.centerIn: parent
+            text: card.catalog ? card.catalog.t("new") : ""
+            color: Commons.Color.popups.background
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+        Txt {
+          text: card.expanded ? "\u{F0140}" : "\u{F0142}"
+          dim: 1.6
+        }
+      }
+    }
+
+    // Body.
+    Column {
+      visible: card.expanded
+      width: parent.width
+      spacing: Style.space(8)
+
+      Txt {
+        text: card.metaText()
+        color: card.kindColor
+        font.pixelSize: Style.font.caption
+      }
+
+      Txt {
+        width: parent.width
+        visible: text !== ""
+        text: card.entry.summary || (card.entry.pending && card.catalog ? card.catalog.t("pending") : "")
+        wrapMode: Text.Wrap
+        dim: card.entry.summary ? 1.1 : 1.8
+        font.italic: !card.entry.summary
+        lineHeight: 1.15
+      }
+
+      // The request that started it, as a quote.
+      Item {
+        width: parent.width
+        visible: card.entry.kind === "agent" && (card.entry.prompts || []).length > 0
+        height: visible ? quote.implicitHeight : 0
+        Rectangle {
+          width: Style.space(2)
+          height: parent.height
+          color: card.kindColor
+          opacity: 0.5
+        }
+        Txt {
+          id: quote
+          x: Style.space(10)
+          width: parent.width - x
+          text: card.catalog && parent.visible
+                ? card.catalog.t("request").arg(String(card.entry.prompts[0]).slice(0, 240) + (String(card.entry.prompts[0]).length > 240 ? " …" : ""))
+                : ""
+          wrapMode: Text.Wrap
+          dim: 1.7
+          font.pixelSize: Style.font.caption
+          font.italic: true
+        }
+      }
+
+      Repeater {
+        model: card.expanded ? (card.entry.items || []) : []
+
+        ItemBlock {
+          required property var modelData
+          readonly property string key: card.entry.id + "/" + modelData.key
+          width: parent.width
+          model: modelData
+          uid: key
+          panel: card.panel
+          catalog: card.catalog
+          expanded: card.panel ? card.panel.isOpen("i:" + key, card.level >= 3) : false
+          onToggled: if (card.panel) card.panel.toggleOpen("i:" + key, card.level >= 3)
+        }
+      }
+
+      // ---- Undo: button, confirmation with a preview, result.
+      Item { width: 1; height: Style.space(2) }
+
+      Txt {
+        visible: !!card.entry.undone
+        text: card.catalog && visible ? "\u{F054C}  " + card.catalog.t("undo.done").arg(card.timeText(card.entry.undone)) : ""
+        dim: 1.6
+        font.pixelSize: Style.font.caption
+        font.italic: true
+      }
+
+      Row {
+        visible: !card.entry.undone && !card.plan
+        spacing: Style.space(10)
+        Button {
+          visible: !!card.entry.undoable
+          bordered: true
+          text: card.catalog ? card.catalog.t("undo.button") : ""
+          iconText: "\u{F054C}"
+          fontSize: Style.font.caption
+          iconSize: Style.font.bodySmall
+          enabled: card.panel && !card.panel.undoBusy
+          onClicked: card.panel.planUndo(card.entry.id)
+        }
+        Txt {
+          visible: !card.entry.undoable && (card.entry.items || []).length > 0 && card.entry.kind !== "system"
+          text: card.catalog ? card.catalog.t("undo.unavailable") : ""
+          dim: 2
+          font.pixelSize: Style.font.caption
+          font.italic: true
+        }
+      }
+
+      Rectangle {
+        visible: !!card.plan
+        width: parent.width
+        height: visible ? confirm.implicitHeight + Style.space(20) : 0
+        radius: Style.space(8)
+        color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.07)
+        border.width: Style.spacing.hairline
+        border.color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.45)
+
+        Column {
+          id: confirm
+          x: Style.space(12)
+          y: Style.space(10)
+          width: parent.width - Style.space(24)
+          spacing: Style.space(6)
+
+          Txt {
+            text: card.catalog && card.plan ? ((card.plan.restore || []).length > 0 ? card.catalog.t("undo.ask") : card.catalog.t("undo.nothing")) : ""
+            font.bold: true
+          }
+          Repeater {
+            model: card.plan ? card.plan.restore || [] : []
+            Txt {
+              required property var modelData
+              width: confirm.width
+              text: (modelData.root ? "\u{F0341} " : "") + (modelData.action === "delete" ? "\u{F0156}  " : "\u{F054C}  ") + modelData.path + "  ·  "
+                    + (card.catalog ? card.catalog.t(modelData.action === "delete" ? "undo.delete" : "undo.restore") : "")
+              color: modelData.action === "delete" ? Commons.Color.urgent : Commons.Color.accent
+              elide: Text.ElideMiddle
+              font.pixelSize: Style.font.caption
+            }
+          }
+          Repeater {
+            model: card.plan ? card.plan.skipped || [] : []
+            Txt {
+              required property var modelData
+              width: confirm.width
+              text: "–  " + modelData.path + "  ·  " + modelData.reason
+              wrapMode: Text.Wrap
+              dim: 1.7
+              font.pixelSize: Style.font.caption
+            }
+          }
+          Txt {
+            visible: card.plan && (card.plan.restore || []).length > 0
+            width: confirm.width
+            text: !card.catalog ? "" : card.catalog.t("undo.safety") + (card.needsPassword ? " " + card.catalog.t("undo.password") : "")
+            wrapMode: Text.Wrap
+            dim: 1.9
+            font.pixelSize: Style.font.caption
+            font.italic: true
+          }
+          Row {
+            spacing: Style.space(10)
+            topPadding: Style.space(4)
+            Button {
+              visible: card.plan && (card.plan.restore || []).length > 0
+              bordered: true
+              active: true
+              text: card.catalog ? card.catalog.t(card.needsPassword ? "undo.confirmPassword" : "undo.confirm") : ""
+              iconText: "\u{F054C}"
+              fontSize: Style.font.caption
+              iconSize: Style.font.bodySmall
+              enabled: card.panel && !card.panel.undoBusy
+              onClicked: card.panel.confirmUndo()
+            }
+            Button {
+              bordered: true
+              text: card.catalog ? card.catalog.t("undo.cancel") : ""
+              fontSize: Style.font.caption
+              onClicked: card.panel.cancelUndo()
+            }
+          }
+        }
+      }
+
+      Txt {
+        visible: !!card.result
+        width: parent.width
+        wrapMode: Text.Wrap
+        text: !card.result || !card.catalog ? ""
+              : card.result.ok ? "\u{F012C}  " + card.catalog.tn("undo.ok", (card.result.restore || []).length).arg((card.result.restore || []).length) + (card.result.note ? " " + card.result.note : "")
+              : "\u{F05D6}  " + (card.result.error || card.catalog.t("undo.failed"))
+        color: card.result && card.result.ok ? Commons.Color.accent : Commons.Color.urgent
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+}

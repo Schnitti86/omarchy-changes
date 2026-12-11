@@ -1,0 +1,691 @@
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+// The change log: a timeline of what was changed (by agents, by hand, by the
+// system) and a comparison with the original Omarchy install, in three
+// levels of detail. Content comes from `bin/omarchy-changes json` (the backend
+// shipped in this folder, asked for text in the shell's language); the log file
+// itself is watched, so the bar badge counts unseen changes and an open
+// panel picks up new entries and finished summaries on its own.
+Panel {
+  id: root
+  moduleName: "schnitti.changes"
+  ipcTarget: "schnitti.changes"
+  manageIpc: false
+
+  property var anchorItem: null
+  property var hostWidget: null
+  readonly property var barIdentity: hostWidget || root
+
+  readonly property string dataDir: Quickshell.env("HOME") + "/.local/share/omarchy-changes"
+  // The backend ships inside the plugin folder, wherever that was cloned to.
+  readonly property string backend: decodeURIComponent(String(Qt.resolvedUrl("bin/omarchy-changes")).replace(/^file:\/\//, ""))
+  function backendCommand(args) { return [backend, "--lang", Commons.I18n.language].concat(args) }
+
+  // Recording is set up once, from the card the panel shows until then.
+  readonly property bool needsSetup: !!log && !!log.setup && log.setup.ready === false
+  property bool setupBusy: false
+  property bool setupFailed: false
+  function runSetup() {
+    if (setupBusy) return
+    setupBusy = true
+    setupFailed = false
+    setupProc.command = backendCommand(["setup"])
+    setupProc.running = true
+  }
+
+  property var log: null
+  property bool loading: false
+  property bool failed: false
+  property string view: "history"     // "history" | "original"
+  property int level: 1                // 1 brief, 2 medium, 3 full
+  property string filter: "all"        // "all" | "agent" | "manual" | "system"
+
+  // Per-entry and per-item overrides of the level, and revealed secrets.
+  property var opens: ({})
+  property var revealed: ({})
+
+  // "Seen" bookkeeping: lastSeen is persisted; freshSince is what this
+  // viewing compares against, so new entries stay marked while it is open.
+  property real lastSeen: 0
+  property real freshSince: 0
+  property int unseen: 0
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  function isOpen(key, byLevel) {
+    return opens[key] !== undefined ? opens[key] : byLevel
+  }
+  function toggleOpen(key, byLevel) {
+    var m = Object.assign({}, opens)
+    m[key] = !isOpen(key, byLevel)
+    opens = m
+  }
+  function toggleReveal(key) {
+    var m = Object.assign({}, revealed)
+    m[key] = !m[key]
+    revealed = m
+  }
+  function setLevel(l) {
+    level = l
+    opens = ({})
+  }
+  function setView(v) {
+    view = v
+    opens = ({})
+    if (scroll) scroll.contentY = 0
+  }
+  function setFilter(f) {
+    filter = f
+    if (scroll) scroll.contentY = 0
+  }
+
+  function entryTime(e) {
+    var a = Date.parse(e.start || ""), b = Date.parse(e.end || "")
+    return Math.max(isNaN(a) ? 0 : a, isNaN(b) ? 0 : b)
+  }
+  function isFresh(e) {
+    return freshSince > 0 && entryTime(e) > freshSince
+  }
+
+  function markSeen() {
+    freshSince = lastSeen
+    lastSeen = Date.now()
+    unseen = 0
+    seenFile.setText(new Date(lastSeen).toISOString() + "\n")
+  }
+
+  function openFromHotkey() {
+    root.controller.show()
+    root.markSeen()
+    root.refresh()
+  }
+  function close() {
+    revealed = ({})
+    undoPlan = null
+    undoResult = null
+    root.controller.hide()
+  }
+  function toggle() {
+    if (root.opened) root.close()
+    else root.openFromHotkey()
+  }
+  function switchPanel(direction) {
+    if (root.bar && typeof root.bar.switchPanelFrom === "function")
+      return root.bar.switchPanelFrom(root.barIdentity, direction)
+    return false
+  }
+
+  function refresh() {
+    if (reader.running) { refreshAgain = true; return }
+    loading = true
+    reader.command = backendCommand(["json"])
+    reader.running = true
+  }
+  property bool refreshAgain: false
+
+  // ---- Keyboard cursor over the visible history entries.
+  property string cursorId: ""
+  property var cards: ({})   // entry id -> EntryCard, filled by the cards themselves
+
+  readonly property var visibleIds: {
+    var out = []
+    for (var i = 0; i < days.length; i++)
+      for (var j = 0; j < days[i].entries.length; j++) out.push(days[i].entries[j].id)
+    return out
+  }
+  onVisibleIdsChanged: if (visibleIds.indexOf(cursorId) < 0) cursorId = visibleIds.length > 0 ? visibleIds[0] : ""
+
+  function registerCard(id, item) { cards[id] = item }
+  function unregisterCard(id, item) { if (cards[id] === item) delete cards[id] }
+
+  function entryById(id) {
+    var entries = log && log.entries ? log.entries : []
+    for (var i = 0; i < entries.length; i++) if (entries[i].id === id) return entries[i]
+    return null
+  }
+
+  function moveCursor(step) {
+    if (visibleIds.length === 0) return
+    var i = visibleIds.indexOf(cursorId)
+    i = i < 0 ? 0 : Math.max(0, Math.min(visibleIds.length - 1, i + step))
+    cursorId = visibleIds[i]
+    Qt.callLater(ensureVisible, cursorId)
+  }
+
+  function ensureVisible(id) {
+    var card = cards[id]
+    if (!card || !scroll) return
+    var body = scroll.contentItem
+    var y = card.mapToItem(body, 0, 0).y
+    var margin = Style.space(12)
+    var maxY = Math.max(0, scroll.contentHeight - scroll.height)
+    if (y < scroll.contentY + margin || card.height > scroll.height)
+      scroll.contentY = Math.max(0, Math.min(maxY, y - margin))
+    else if (y + card.height > scroll.contentY + scroll.height - margin)
+      scroll.contentY = Math.max(0, Math.min(maxY, y + card.height - scroll.height + margin))
+  }
+
+  function activateCursor() {
+    if (undoPlan) { confirmUndo(); return }
+    if (!cursorId) return
+    toggleOpen("e:" + cursorId, level >= 2)
+    Qt.callLater(ensureVisible, cursorId)
+  }
+
+  function undoCursor() {
+    var e = entryById(cursorId)
+    if (!e || !e.undoable || e.undone) return
+    var m = Object.assign({}, opens)
+    m["e:" + e.id] = true
+    opens = m
+    planUndo(e.id)
+  }
+
+  // ---- Undo: a dry run first (shown as a preview in the card), then the real one.
+  property var undoPlan: null
+  property var undoResult: null
+  property bool undoBusy: false
+
+  function planUndo(id) {
+    if (undoBusy) return
+    undoResult = null
+    undoPlan = null
+    undoBusy = true
+    undoProc.dry = true
+    undoProc.command = backendCommand(["undo", String(id), "--dry-run"])
+    undoProc.running = true
+  }
+  function confirmUndo() {
+    if (undoBusy || !undoPlan) return
+    undoBusy = true
+    undoProc.dry = false
+    undoProc.command = backendCommand(["undo", String(undoPlan.id)])
+    undoProc.running = true
+  }
+  function cancelUndo() {
+    undoPlan = null
+  }
+
+  Process {
+    id: undoProc
+    property bool dry: true
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.undoBusy = false
+        var res = null
+        try { res = JSON.parse(String(text || "")) } catch (e) { res = null }
+        if (!res || typeof res !== "object") res = { ok: false, error: "", id: root.undoPlan ? root.undoPlan.id : "" }
+        if (undoProc.dry && res.ok) {
+          root.undoPlan = res
+        } else {
+          if (!res.id && root.undoPlan) res.id = root.undoPlan.id
+          root.undoPlan = null
+          root.undoResult = res
+          root.refresh()
+        }
+      }
+    }
+  }
+
+  // Counts unseen entries straight from the stored log, without the full
+  // JSON build, so the bar badge costs no process.
+  function countUnseen(raw) {
+    var list
+    try { list = JSON.parse(raw) } catch (e) { return }
+    if (!Array.isArray(list)) return
+    var n = 0
+    for (var i = 0; i < list.length && i < 5000; i++) if (lastSeen > 0 && entryTime(list[i]) > lastSeen) n++
+    unseen = root.opened ? 0 : n
+  }
+
+  readonly property var counts: {
+    var c = { all: 0, agent: 0, manual: 0, system: 0 }
+    var entries = log && log.entries ? log.entries : []
+    for (var i = 0; i < entries.length; i++) {
+      c.all++
+      var k = entries[i].kind === "agent" || entries[i].kind === "manual" ? entries[i].kind : "system"
+      c[k]++
+    }
+    return c
+  }
+
+  // History grouped by day, newest first, after the filter.
+  readonly property var days: {
+    var out = []
+    var entries = log && log.entries ? log.entries : []
+    var loc = Qt.locale(Commons.I18n.formatLocale)
+    var today = new Date()
+    var yesterday = new Date(today.getTime() - 86400000)
+    function same(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate() }
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i]
+      var k = e.kind === "agent" || e.kind === "manual" ? e.kind : "system"
+      if (filter !== "all" && k !== filter) continue
+      var d = new Date(e.start)
+      var label = isNaN(d.getTime()) ? "–"
+        : same(d, today) ? strings.t("today") + " · " + d.toLocaleDateString(loc, strings.t("format.day"))
+        : same(d, yesterday) ? strings.t("yesterday") + " · " + d.toLocaleDateString(loc, strings.t("format.day"))
+        : d.toLocaleDateString(loc, strings.t("format.dayYear"))
+      if (out.length === 0 || out[out.length - 1].label !== label) out.push({ label: label, entries: [] })
+      out[out.length - 1].entries.push(e)
+    }
+    return out
+  }
+
+  readonly property string statsText: {
+    if (!log || needsSetup) return ""
+    var d = new Date(log.install)
+    var since = isNaN(d.getTime()) ? "" : d.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), strings.t("format.date"))
+    var files = log.stats ? log.stats.files || 0 : 0
+    return strings.t("stats").arg(since)
+      .arg(strings.tn("entries", counts.all).arg(Commons.I18n.formatNumber(counts.all)))
+      .arg(strings.tn("files", files).arg(Commons.I18n.formatNumber(files)))
+  }
+
+  property Flickable scroll: null
+
+  Process {
+    id: reader
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.loading = false
+        var raw = String(text || "")
+        if (raw.length > 0 && raw.length <= 16 * 1024 * 1024) {
+          try {
+            var parsed = JSON.parse(raw)
+            if (!parsed || !Array.isArray(parsed.entries)) throw new Error("shape")
+            root.log = parsed
+            root.failed = false
+          } catch (e) {
+            root.failed = !root.log
+          }
+        } else {
+          root.failed = !root.log
+        }
+        if (root.refreshAgain) {
+          root.refreshAgain = false
+          Qt.callLater(root.refresh)
+        }
+      }
+    }
+  }
+
+  Process {
+    id: setupProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.setupBusy = false
+        var res = null
+        try { res = JSON.parse(String(text || "")) } catch (e) { res = null }
+        root.setupFailed = !res || res.ready !== true
+        root.refresh()
+      }
+    }
+  }
+
+  // The backend's texts (statuses, group titles) come in the language they
+  // were asked for: ask again when the language changes.
+  Connections {
+    target: Commons.I18n
+    function onLanguageChanged() { if (root.opened) root.refresh() }
+  }
+
+  FileView {
+    id: seenFile
+    path: root.dataDir + "/seen"
+    printErrors: false
+    onLoaded: {
+      var t = Date.parse(String(text()).trim())
+      if (!isNaN(t)) root.lastSeen = t
+      entriesFile.reload()
+    }
+  }
+
+  FileView {
+    id: entriesFile
+    path: root.dataDir + "/entries.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      root.countUnseen(text())
+      if (root.opened) liveRefresh.restart()
+    }
+  }
+
+  // Several writes land together (record, then the summary): read once.
+  Timer {
+    id: liveRefresh
+    interval: 800
+    onTriggered: root.refresh()
+  }
+
+  ShellIpc {
+    target: root.ipcTarget
+    function open(): void { root.openFromHotkey() }
+    function close(): void { root.close() }
+    function show(): void { root.openFromHotkey() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    function detail(n: string): void { root.setLevel(Math.max(1, Math.min(3, Number(n) || 1))) }
+    function showView(v: string): void { root.setView(v === "original" ? "original" : "history") }
+    function planUndo(id: string): void { root.planUndo(id) }
+    function confirmUndo(): void { root.confirmUndo() }
+    function cancelUndo(): void { root.cancelUndo() }
+    function showFilter(f: string): void { root.setFilter(["agent", "manual", "system"].indexOf(f) >= 0 ? f : "all") }
+  }
+
+  KeyboardPanel {
+    id: panel
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
+    bar: root.bar
+    open: root.opened
+    centerOnBar: false
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(700))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(780))
+
+    content: PanelKeyCatcher {
+      id: keys
+      anchors.fill: parent
+      implicitHeight: header.implicitHeight + Style.space(12) + body.implicitHeight
+      onCloseRequested: root.undoPlan ? root.cancelUndo() : root.close()
+      onActivateRequested: function(modifiers) { if (root.view === "history") root.activateCursor() }
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, dy) {
+        if (root.view === "history" && dy !== 0 && !root.undoPlan) { root.moveCursor(dy); return }
+        flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, flick.contentY + dy * Style.space(80)))
+      }
+      onTextKey: function(t, modifiers) {
+        if (t === "1" || t === "2" || t === "3") root.setLevel(Number(t))
+        else if (t === "v") root.setView(root.view === "history" ? "original" : "history")
+        else if (t === "f") {
+          var order = ["all", "agent", "manual", "system"]
+          root.setFilter(order[(order.indexOf(root.filter) + 1) % order.length])
+        }
+        else if (t === "r") root.refresh()
+        else if (t === "u" && root.view === "history") root.undoCursor()
+        else if (t === "y" && root.undoPlan) root.confirmUndo()
+      }
+
+      // ---- Header: title, stats, switches.
+      Column {
+        id: header
+        width: parent.width
+        spacing: Style.space(10)
+
+        Item {
+          width: parent.width
+          height: titleText.implicitHeight
+          Txt {
+            id: titleText
+            text: "\u{F02DA}  " + strings.t("title")
+            font.pixelSize: Style.font.title
+            font.bold: true
+          }
+          Txt {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.loading && root.log ? "\u{F0450}  " + root.statsText : root.statsText
+            dim: 1.7
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        Item {
+          width: parent.width
+          height: Math.max(viewGroup.implicitHeight, levelGroup.implicitHeight)
+          ButtonGroup {
+            id: viewGroup
+            focusable: false
+            fontSize: Style.font.bodySmall
+            options: [{ value: "history", label: "\u{F0BD4}  " + strings.t("view.history") },
+                      { value: "original", label: "\u{F08AA}  " + strings.t("view.original") }]
+            value: root.view
+            onChanged: function(v) { root.setView(v) }
+          }
+          ButtonGroup {
+            id: levelGroup
+            anchors.right: parent.right
+            focusable: false
+            fontSize: Style.font.bodySmall
+            options: [{ value: "1", label: strings.t("level.1") }, { value: "2", label: strings.t("level.2") }, { value: "3", label: strings.t("level.3") }]
+            value: String(root.level)
+            onChanged: function(v) { root.setLevel(Number(v)) }
+          }
+        }
+
+        ButtonGroup {
+          visible: root.view === "history"
+          focusable: false
+          fontSize: Style.font.caption
+          spacing: Style.space(6)
+          options: [
+            { value: "all", label: strings.t("filter.all") + "  " + root.counts.all },
+            { value: "agent", label: "\u{F167A}  " + strings.t("kind.agent") + "  " + root.counts.agent },
+            { value: "manual", label: "\u{F06BC}  " + strings.t("kind.manual") + "  " + root.counts.manual },
+            { value: "system", label: "\u{F08BB}  " + strings.t("kind.system") + "  " + root.counts.system }
+          ]
+          value: root.filter
+          onChanged: function(v) { root.setFilter(v) }
+        }
+
+        Txt {
+          text: root.view === "history" ? strings.t("hint") : strings.t("hint.original")
+          dim: 2.2
+          font.pixelSize: Style.font.caption
+        }
+
+        Rectangle {
+          width: parent.width
+          height: Style.spacing.hairline
+          color: Commons.Color.popups.text
+          opacity: 0.12
+        }
+      }
+
+      Flickable {
+        id: flick
+        anchors.top: header.bottom
+        anchors.topMargin: Style.space(12)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        contentWidth: width
+        contentHeight: body.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        Component.onCompleted: root.scroll = flick
+
+        Column {
+          id: body
+          width: flick.width - Style.space(8)
+          spacing: Style.space(14)
+
+          Txt {
+            visible: !root.log
+            text: root.failed ? strings.t("failed").arg(root.backend) : strings.t("loading")
+            dim: 1.6
+            font.italic: true
+          }
+
+          // ---- First run: say what setting up does, and do it on request.
+          Column {
+            visible: root.needsSetup
+            width: body.width
+            spacing: Style.space(8)
+
+            Txt {
+              text: strings.t("setup.title")
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+            }
+            Txt {
+              width: parent.width
+              text: strings.t("setup.text")
+              wrapMode: Text.Wrap
+              dim: 1.3
+            }
+            Repeater {
+              model: !root.needsSetup ? []
+                : [strings.t("setup.repo").arg(root.log.setup.data || ""), strings.t("setup.timer")]
+                  .concat(root.log.setup.claude ? [strings.t("setup.hook")] : [])
+                  .concat([strings.t("setup.command"), strings.t("setup.summaries")])
+              Txt {
+                required property var modelData
+                x: Style.space(8)
+                width: parent.width - x
+                text: "•  " + modelData
+                wrapMode: Text.Wrap
+                dim: 1.5
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+            Button {
+              bordered: true
+              active: true
+              text: root.setupBusy ? strings.t("setup.busy") : strings.t("setup.button")
+              iconText: "\u{F02DA}"
+              enabled: !root.setupBusy
+              onClicked: root.runSetup()
+            }
+            Txt {
+              visible: root.setupFailed
+              width: parent.width
+              text: strings.t("setup.failed").arg(root.backend)
+              wrapMode: Text.Wrap
+              color: Commons.Color.urgent
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // ---- History.
+          Repeater {
+            model: root.view === "history" ? root.days : []
+
+            Column {
+              id: day
+              required property var modelData
+              width: body.width
+              spacing: Style.space(2)
+
+              Txt {
+                bottomPadding: Style.space(6)
+                text: day.modelData.label
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.capitalization: Font.AllUppercase
+                font.letterSpacing: Style.space(1)
+                dim: 1.6
+              }
+
+              Repeater {
+                model: day.modelData.entries
+
+                EntryCard {
+                  required property var modelData
+                  required property int index
+                  width: day.width
+                  entry: modelData
+                  level: root.level
+                  panel: root
+                  catalog: strings
+                  fresh: root.isFresh(modelData)
+                  lastInDay: index === day.modelData.entries.length - 1
+                  hasCursor: root.cursorId === modelData.id
+                  expanded: root.isOpen("e:" + modelData.id, root.level >= 2)
+                  onToggled: {
+                    root.cursorId = modelData.id
+                    root.toggleOpen("e:" + modelData.id, root.level >= 2)
+                  }
+                }
+              }
+            }
+          }
+
+          // ---- Compared to the original install.
+          Repeater {
+            model: root.view === "original" && root.log ? (root.log.baseline || []) : []
+
+            Column {
+              id: group
+              required property var modelData
+              readonly property string groupKey: "g:" + (modelData.id || modelData.title)
+              readonly property bool groupOpen: root.isOpen(groupKey, root.level >= 2)
+              width: body.width
+              spacing: Style.space(6)
+
+              Item {
+                width: parent.width
+                height: groupTitle.implicitHeight + Style.space(8)
+                Rectangle {
+                  anchors.fill: parent
+                  anchors.leftMargin: -Style.space(6)
+                  anchors.rightMargin: -Style.space(6)
+                  radius: Style.space(6)
+                  color: Commons.Color.popups.text
+                  opacity: groupHover.containsMouse ? 0.06 : 0.03
+                }
+                MouseArea {
+                  id: groupHover
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.toggleOpen(group.groupKey, root.level >= 2)
+                }
+                Txt {
+                  id: groupTitle
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: group.modelData.title
+                  font.pixelSize: Style.font.subtitle
+                  font.bold: true
+                }
+                Txt {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.tn("items", group.modelData.items.length).arg(Commons.I18n.formatNumber(group.modelData.items.length))
+                        + "  " + (group.groupOpen ? "\u{F0140}" : "\u{F0142}")
+                  dim: 1.7
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Repeater {
+                model: group.groupOpen ? group.modelData.items : []
+                ItemBlock {
+                  required property var modelData
+                  readonly property string key: "base/" + modelData.key
+                  x: Style.space(8)
+                  width: group.width - x
+                  model: modelData
+                  uid: key
+                  panel: root
+                  catalog: strings
+                  expanded: root.isOpen("i:" + key, root.level >= 3)
+                  onToggled: root.toggleOpen("i:" + key, root.level >= 3)
+                }
+              }
+            }
+          }
+
+          Txt {
+            visible: root.log && !root.needsSetup && root.view === "history" && root.days.length === 0
+            text: root.filter === "all" ? strings.t("empty") : strings.t("emptyFilter")
+            dim: 1.6
+            font.italic: true
+          }
+        }
+      }
+    }
+  }
+}
