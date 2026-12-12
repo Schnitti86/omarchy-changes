@@ -30,6 +30,7 @@ the plugin folder and is found by the panel through its own path.
                                   recent changes for another agent: who, when, files, title;
                                   never request texts or private entries
   omarchy-changes scan [--dry-run]     check every entry again for private content
+  omarchy-changes clear-ops [--dry-run]  drop stored content of note-only files from older entries
 
 Used by the timer, the hooks and the panel:
   omarchy-changes auto            timer entry point: record manual changes
@@ -56,6 +57,7 @@ import datetime as dt
 import difflib
 import fcntl
 import glob
+import hashlib
 import json
 import math
 import os
@@ -155,19 +157,31 @@ def _unique(items):
     return list(dict.fromkeys(items))
 
 
+def covered(p, roots):
+    """The root in `roots` that path p is, or lies under; None otherwise."""
+    for r in roots:
+        if p == r or p.startswith(r + "/"):
+            return r
+    return None
+
+
 _cfg = user_config()
 _private = _cfg.get("private") if isinstance(_cfg.get("private"), dict) else {}
+# Files whose content is never stored: only a checksum, so that a change
+# still shows up. They win over "track" and "settings".
+NOTE_ONLY = _unique(home_paths(_private.get("note_only")))
 # Path rules and keywords that make an entry private (see "Privacy" in the README).
 PRIVATE_PATHS = [p.strip() for p in _private.get("paths") or [] if isinstance(p, str) and p.strip()][:100] \
     if isinstance(_private.get("paths"), list) else []
 KEYWORDS = [k.strip() for k in _private.get("keywords") or [] if isinstance(k, str) and 0 < len(k.strip()) < 60][:200] \
     if isinstance(_private.get("keywords"), list) else []
 _untrack = set(home_paths(_cfg.get("untrack")))
-TRACKED = _unique([p for p in DEFAULT_TRACKED + home_paths(_cfg.get("track")) if p not in _untrack])
+TRACKED = _unique([p for p in DEFAULT_TRACKED + home_paths(_cfg.get("track"))
+                   if p not in _untrack and not covered(p, NOTE_ONLY)])
 EXCLUDE_GLOBS = _unique(DEFAULT_EXCLUDE + [g for g in _cfg.get("exclude", []) if isinstance(g, str) and g and "\n" not in g]
                         if isinstance(_cfg.get("exclude", []), list) else DEFAULT_EXCLUDE)
 ETC_ROOTS = _unique(DEFAULT_ETC + etc_paths(_cfg.get("etc")))
-SETTINGS = _unique(DEFAULT_SETTINGS + home_paths(_cfg.get("settings")))
+SETTINGS = _unique([p for p in DEFAULT_SETTINGS + home_paths(_cfg.get("settings")) if not covered(p, NOTE_ONLY)])
 RELEVANT_PREFIXES = [os.path.join(HOME, p) for p in (".config", ".local/bin", ".bashrc",
                      ".bash_profile", ".claude/settings")] + ["/etc/"]
 
@@ -307,10 +321,10 @@ def git_env():
     return env
 
 
-def git(*args, check=True, input=None):
+def git(*args, check=True, input=None, env=None):
     r = subprocess.run(["git", "--git-dir", GITDIR, "--work-tree", HOME, "-c", "advice.addEmbeddedRepo=false",
                         "-c", "rerere.enabled=false", *args],
-                       capture_output=True, text=True, input=input, cwd=HOME, env=git_env())
+                       capture_output=True, text=True, input=input, cwd=HOME, env={**git_env(), **(env or {})})
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout
@@ -609,8 +623,116 @@ def ensure_repo():
 
 
 def write_exclude():
+    # Note-only files are named from the top of $HOME, so that git never
+    # adds them again, not even inside a tracked folder.
+    anchored = ["/" + re.sub(r"([\\*?\[\]!#])", r"\\\1", p) for p in NOTE_ONLY]
     with open(os.path.join(GITDIR, "info", "exclude"), "w") as f:
-        f.write("\n".join(EXCLUDE_GLOBS) + "\n")
+        f.write("\n".join(EXCLUDE_GLOBS + anchored) + "\n")
+
+
+NOTE_DIR = os.path.join(STATE, "note-only")
+NOTE_REL = STATE_REL + "/note-only/"
+
+
+def note_only_of(f):
+    """For a path in the repository: the note-only file it stands for
+    (relative to $HOME), whether it is the file itself (older commits) or
+    its checksum under state/note-only; None for any other path."""
+    if f.startswith(NOTE_REL) and f.endswith(".sha256"):
+        return f[len(NOTE_REL):-7]
+    return f if covered(f, NOTE_ONLY) else None
+
+
+def note_only_files():
+    out = []
+    for p in NOTE_ONLY:
+        full = os.path.join(HOME, p)
+        if os.path.isdir(full) and not os.path.islink(full):
+            out += [os.path.relpath(os.path.join(dp, n), HOME) for dp, _, fns in os.walk(full) for n in fns]
+        elif os.path.lexists(full):
+            out.append(p)
+    return out
+
+
+def checksum_text(digest):
+    return "sha256:" + digest + "\n"
+
+
+def file_digest(full):
+    h = hashlib.sha256()
+    if os.path.islink(full):
+        h.update(os.readlink(full).encode())
+    else:
+        with open(full, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+def note_only_switch():
+    """Stop storing the content of note-only files that are still in the
+    repository: a commit of its own takes them out and puts in a checksum
+    each (state/note-only/<path>.sha256, from the last stored state), then
+    the index follows. Only index and objects are written, plus the checksum
+    files. Returns the paths taken out."""
+    if not NOTE_ONLY or not os.path.isdir(GITDIR):
+        return []
+    write_exclude()
+    found = []
+    for rec in git("ls-files", "-s", "-z", "--", *NOTE_ONLY, check=False).split("\0"):
+        meta, _, path = rec.partition("\t")
+        if path and covered(path, NOTE_ONLY):
+            found.append((path, meta.split()[1]))
+    if not found:
+        return []
+    sums = []
+    for path, blob in found:
+        data = subprocess.run(["git", "--git-dir", GITDIR, "cat-file", "blob", blob], capture_output=True,
+                              cwd=HOME, env=git_env()).stdout
+        text = checksum_text(hashlib.sha256(data).hexdigest())
+        rel = NOTE_REL + path + ".sha256"
+        os.makedirs(os.path.dirname(os.path.join(HOME, rel)), exist_ok=True)
+        atomic_write(os.path.join(HOME, rel), text)
+        sums.append((rel, git("hash-object", "-w", "--stdin", input=text).strip()))
+    paths = [p for p, _ in found]
+    head = git("rev-parse", "-q", "--verify", "HEAD", check=False).strip()
+    if head:
+        idx = os.path.join(DATA, ".index-note-only")
+        env = {"GIT_INDEX_FILE": idx}
+        try:
+            git("read-tree", head, env=env)
+            git("update-index", "--force-remove", "--", *paths, env=env)
+            for rel, sha in sums:
+                git("update-index", "--add", "--cacheinfo", f"100644,{sha},{rel}", env=env)
+            tree = git("write-tree", env=env).strip()
+            new = git("commit-tree", tree, "-p", head, "-m", "Note only: content no longer stored").strip()
+            git("update-ref", "HEAD", new, head)
+        finally:
+            if os.path.exists(idx):
+                os.remove(idx)
+    git("rm", "--cached", "-q", "--ignore-unmatch", "--", *paths)
+    for rel, sha in sums:
+        git("update-index", "--add", "--cacheinfo", f"100644,{sha},{rel}")
+    return paths
+
+
+def note_only_refresh():
+    """Write the checksum of every note-only file as it is now; drop those
+    of files that are gone or no longer note-only."""
+    want = {}
+    for p in note_only_files():
+        try:
+            want[os.path.join(NOTE_DIR, p + ".sha256")] = checksum_text(file_digest(os.path.join(HOME, p)))
+        except OSError:
+            pass
+    for full, text in want.items():
+        if read_text(full) != text:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            atomic_write(full, text)
+    for dp, _, fns in os.walk(NOTE_DIR):
+        for n in fns:
+            if os.path.join(dp, n) not in want:
+                os.remove(os.path.join(dp, n))
 
 
 def write_state():
@@ -664,6 +786,8 @@ def snapshot(message):
     """Commit tracked files; return the new commit id or None if nothing changed."""
     ensure_repo()
     write_exclude()
+    note_only_switch()
+    note_only_refresh()
     write_state()
     tracked_before = set(git("ls-files", check=False).splitlines())
     paths = []
@@ -1248,6 +1372,8 @@ def claims(text, f):
     """How strongly a session's actions claim tracked file f: 2 named, 1 implied, 0 not."""
     if not text:
         return 0
+    if f.startswith(NOTE_REL):
+        f = note_only_of(f) or f        # a checksum stands for its file
     if f.startswith(STATE_REL + "/etc/"):
         keys = ["/etc/" + f.split("state/etc/", 1)[1]]
     elif f.startswith(STATE_REL + "/"):
@@ -1501,7 +1627,9 @@ def add_events(e, events, tracked_now):
     prompts, cmds, ops = split_events(events)
     known = {p["time"] for p in e.get("prompts", [])}
     e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
-    e["ops"] = e.get("ops", []) + [o for o in ops if os.path.relpath(o["path"], HOME) not in tracked_now]
+    # Tracked files are in git; note-only files are never stored, only noted.
+    e["ops"] = e.get("ops", []) + [o for o in ops if rel_home(o["path"]) not in tracked_now
+                                   and not covered(rel_home(o["path"]), NOTE_ONLY)]
     e["commands"] = e.get("commands", []) + cmds
     note_agent(e, events)
     return bool(ops or cmds)
@@ -1765,6 +1893,14 @@ def git_items(e, notes):
     for f, shas in entry_files(e).items():
         base, last = parent_or_empty(shas[0]), shas[-1]
         status = git("diff", "--name-status", base, last, "--", f, check=False).strip()[:1]
+        hidden = note_only_of(f)
+        if hidden:
+            # Only noted: that it changed, never what.
+            items.append({"key": f, "label": "~/" + hidden, "path": "~/" + hidden, "kind": "file",
+                          "status": {"A": tr("status.new"), "D": tr("status.deleted")}.get(status, tr("status.changed")),
+                          "new": False, "note": notes.get("~/" + hidden, ""), "noteOnly": True,
+                          "lines": [line(" ", tr("noteOnly"))], "more": 0})
+            continue
         raw = git("diff", "--no-color", "-U2", base, last, "--", f, check=False)
         lines = []
         in_hunk = False
@@ -1809,7 +1945,11 @@ def op_items(ops, notes):
         lines = []
         status = tr("status.changed")
         fresh = False
+        hidden = bool(covered(rel_home(p), NOTE_ONLY))
         for o in os_:
+            if (hidden or o.get("cleared")) and o["kind"] in ("write", "edit", "content", "diff"):
+                lines.append(line("@", tr("op.written" if o["kind"] == "write" else "op.edited", o["time"][11:16])))
+                continue
             if o["kind"] == "write":
                 if o is os_[0]:
                     status = tr("status.new")
@@ -1829,6 +1969,8 @@ def op_items(ops, notes):
             elif o["kind"] == "note":
                 lines += [line(" ", l) for l in o.get("new", "").splitlines()]
                 status = o.get("status", "")
+        if hidden or any(o.get("cleared") for o in os_):
+            lines.append(line(" ", tr("noteOnly")))
         lines, more = cap(lines)
         sp = short(p)
         items.append({"key": p, "label": os_[0].get("label") or sp, "path": sp, "kind": os_[0].get("itemKind") or file_kind(p),
@@ -1886,7 +2028,7 @@ def entry_paths(e):
     for commands, the home paths they name."""
     out = []
     for f in entry_files(e):
-        out.append("/etc/" + f.split("state/etc/", 1)[1] if f.startswith(STATE_REL + "/etc/") else f)
+        out.append("/etc/" + f.split("state/etc/", 1)[1] if f.startswith(STATE_REL + "/etc/") else note_only_of(f) or f)
     out += [rel_home(o.get("path", "")) for o in e.get("ops", [])]
     for c in e.get("commands", []):
         out += re.findall(r"(?:~|\$HOME|\$\{HOME\}|" + re.escape(HOME) + r")/([^\s'\";|&<>()]+)", c.get("cmd", ""))
@@ -1895,10 +2037,10 @@ def entry_paths(e):
 
 def file_text(e):
     """The lines an entry added or removed, in full: from git for its files
-    (not the package list), and the content of its ops."""
+    (not the package list or note-only files), and the content of its ops."""
     out = []
     for f, shas in entry_files(e).items():
-        if f.endswith("state/packages.txt"):
+        if note_only_of(f) or f.endswith("state/packages.txt"):
             continue
         in_hunk = False
         for l in git("diff", "--no-color", "-U0", parent_or_empty(shas[0]), shas[-1], "--", f, check=False).splitlines():
@@ -1906,7 +2048,8 @@ def file_text(e):
             if in_hunk and l[:1] in "+-":
                 out.append(l[1:])
     for o in e.get("ops", []):
-        out += [o.get("old") or "", o.get("new") or ""]
+        if not covered(rel_home(o.get("path", "")), NOTE_ONLY):
+            out += [o.get("old") or "", o.get("new") or ""]
     return "\n".join(out)
 
 
@@ -1992,6 +2135,7 @@ def scan_all(dry=False):
             out["hints"][h] = out["hints"].get(h, 0) + 1
     if not dry:
         save_entries(entries)
+        out["note_only"] = note_only_switch()
     out["seconds"] = round(time.monotonic() - t0, 2)
     return out
 
@@ -2001,8 +2145,8 @@ MIGRATION = 3
 
 def ensure_migrated():
     """The one-time upgrade to schema 3, before anything reads the log: every
-    entry is scanned once. The marker is kept in the log's own config.json
-    (state/ is versioned)."""
+    entry is scanned once and note-only files leave the repository. The
+    marker is kept in the log's own config.json (state/ is versioned)."""
     def done():
         m = load_json(CONFIG, {}).get("migrated")
         return isinstance(m, int) and m >= MIGRATION
@@ -2044,7 +2188,7 @@ def prompt_title(e):
 
 
 def files_title(e):
-    files = [f for fs in (e.get("files") or {}).values() for f in fs] or \
+    files = [note_only_of(f) or f for fs in (e.get("files") or {}).values() for f in fs] or \
             [o["path"] for o in e.get("ops", [])]
     return manual_title(_unique(files)) if files else tr("defaultTitle")
 
@@ -2171,8 +2315,9 @@ def read_text(p):
 
 
 def hidden_reason(path):
-    """Why a file's content is not shown whole: a private path rule."""
-    return tr("hidden.private") if path_rules([rel_home(path)]) else None
+    """Why a file's content is not shown whole: note-only, or a private path rule."""
+    rel = rel_home(path)
+    return tr("noteOnly") if covered(rel, NOTE_ONLY) else tr("hidden.private") if path_rules([rel]) else None
 
 
 def item_from_text(key, label, path, kind, status, text, note=""):
@@ -2328,6 +2473,9 @@ def undo_plan(e):
     mine = set(e.get("commits", []))
     for f, shas in entry_files(e).items():
         root = False
+        if note_only_of(f):
+            skipped.append({"path": "~/" + note_only_of(f), "reason": tr("skip.noteOnly")})
+            continue
         if f.startswith(STATE_REL + "/"):
             if f.endswith("packages.txt"):
                 skipped.append({"path": tr("packages"), "reason": tr("skip.packages")})
@@ -2676,13 +2824,39 @@ def context(since, agent=None):
         files = [short(o["path"]) for o in e.get("ops", [])]
         for f in entry_files(e):
             files.append("pacman" if f.endswith("state/packages.txt") else "/etc/" + f.split("state/etc/", 1)[1]
-                         if f.startswith(STATE_REL + "/etc/") else "~/" + f)
+                         if f.startswith(STATE_REL + "/etc/") else "~/" + (note_only_of(f) or f))
         who = agent_name(e) or e.get("kind", "")
         model = model_label((e.get("agent") or {}).get("model"))
         out.append("- " + json.dumps({"time": e.get("start", ""), "agent": who + (f" ({model})" if model else ""),
                                       "title": re.sub(r"[\x00-\x1f]", " ", title)[:90], "files": _unique(files)[:30]},
                                      ensure_ascii=False))
     return "\n".join(out)
+
+
+def clear_ops(dry=False):
+    """Drop the content that older entries keep of note-only files (agent
+    edits of files that were not tracked). The repository's history still
+    holds older states of them."""
+    out = {"entries": 0, "ops": 0, "dry_run": dry}
+    with Lock():
+        entries = load_entries()
+        for e in entries:
+            n = 0
+            for o in e.get("ops", []):
+                if o.get("kind") != "note" and covered(rel_home(o.get("path", "")), NOTE_ONLY) and (o.get("old") or o.get("new")):
+                    n += 1
+                    if not dry:
+                        o.pop("old", None)
+                        o.pop("new", None)
+                        o["cleared"] = True
+            out["entries"] += n > 0
+            out["ops"] += n
+        if not dry and out["ops"]:
+            save_entries(entries)
+        out["history_commits"] = len(git("log", "--all", "--format=%H", "--diff-filter=AM", "--", *NOTE_ONLY,
+                                         check=False).split()) if NOTE_ONLY else 0
+    out["note"] = tr("clearOps.note", out["history_commits"])
+    return out
 
 
 def agent_out(e):
@@ -2733,6 +2907,7 @@ def seed(path):
                 e["ops"] = [o for o in e["ops"] if not any(d in o["path"] for d in s["drop_ops"])]
             if s.get("drop_commands"):
                 e["commands"] = []
+            e["ops"] = [o for o in e["ops"] if not covered(rel_home(o["path"]), NOTE_ONLY) or o["kind"] == "note"]
             migrate_entry(e)
             classify(e)
             old = find_entry(entries, s["id"])
@@ -2863,7 +3038,7 @@ def status():
             "summaries": summaries_on(),
             "summarizer": bool(summarizer()),
             "claudeDeny": claude_deny(),
-            "private": {"paths": len(PRIVATE_PATHS), "keywords": len(KEYWORDS)},
+            "private": {"paths": len(PRIVATE_PATHS), "keywords": len(KEYWORDS), "noteOnly": len(NOTE_ONLY)},
             "language": language(),
             "data": short(DATA), "config": short(USER_CONFIG)}
 
@@ -2935,7 +3110,7 @@ def uninstall(args):
 
 
 COMMANDS = ("setup", "status", "uninstall", "init", "snapshot", "auto", "hook", "record", "backfill", "summarize",
-            "seed", "json", "checkpoint", "undo", "list", "reveal", "mark", "context", "scan")
+            "seed", "json", "checkpoint", "undo", "list", "reveal", "mark", "context", "scan", "clear-ops")
 
 
 def main():
@@ -3098,6 +3273,11 @@ def main():
                 cfg["migrated"] = MIGRATION
                 save_json(CONFIG, cfg)
         json.dump(res, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+    elif cmd == "clear-ops":
+        if not os.path.isdir(GITDIR):
+            sys.exit(1)
+        json.dump(clear_ops("--dry-run" in a), sys.stdout, ensure_ascii=False, indent=1)
         print()
     else:
         print(__doc__)

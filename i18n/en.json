@@ -164,5 +164,8 @@
   "backend.why.keyword": "one of your keywords found",
   "backend.why.context": "contains lines of a private change",
   "backend.hint.amount": "Contains amounts of money. Press p to make it private.",
-  "backend.hidden.private": "Content hidden (private path rule)"
+  "backend.noteOnly": "Only noted: the content is not stored",
+  "backend.skip.noteOnly": "only noted, no content stored",
+  "backend.hidden.private": "Content hidden (private path rule)",
+  "backend.clearOps.note": "Older states of these files are still in the log's git history (%1 saved states); removing them from there is not possible yet."
 }

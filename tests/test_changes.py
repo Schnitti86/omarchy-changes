@@ -1311,6 +1311,64 @@ class Privacy(Sandbox):
         self.assertEqual([l["s"] for l in item["lines"]], ["Content hidden (private path rule)"])
         self.assertNotIn("move in May", self.run_cli("reveal", "--baseline").stdout)
 
+    def test_note_only_files_are_never_stored(self):
+        cfg = {"track": [".config/tool"], "settings": [".config/tool/creds.conf"]}
+        self.write(".config/omarchy-changes/config.json", json.dumps(cfg))
+        self.write(".config/tool/creds.conf", "user = me\npass = first\n")
+        self.write(".config/tool/other.conf", "a = 1\n")
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        self.assertIn(".config/tool/creds.conf", self.git("ls-tree", "-r", "--name-only", "HEAD"))
+        before = self.git("rev-parse", "HEAD").strip()
+        # Switched on later: the file leaves the repository, its checksum comes in.
+        cfg["private"] = {"note_only": [".config/tool/creds.conf"]}
+        self.write(".config/omarchy-changes/config.json", json.dumps(cfg))
+        self.run_cli("list")
+        changed = self.git("diff", "--name-status", before, "HEAD").split("\n")
+        self.assertIn("D\t.config/tool/creds.conf", changed)
+        self.assertIn("A\t.local/share/omarchy-changes/state/note-only/.config/tool/creds.conf.sha256", changed)
+        self.assertNotIn("creds.conf\n", self.git("ls-files"))
+        self.assertIn("/.config/tool/creds.conf", self.read(".local/share/omarchy-changes/repo/info/exclude"))
+        self.assertEqual(self.stored() if os.path.exists(self.path(".local/share/omarchy-changes/entries.json")) else [], [],
+                         "switching is not a change of its own")
+        self.run_cli("checkpoint", "Config")      # the edited config.json
+        # A change still shows up, without content, and cannot be undone.
+        self.write(".config/tool/creds.conf", "user = me\npass = second\n")
+        conf = self.path(".config/tool/creds.conf")
+        tp = self.transcript("s5", "Change my password", conf, "pass = first", "pass = second")
+        self.run_cli("record", "s5", tp)
+        e = [x for x in self.stored() if x["id"].startswith("claude-s5")][0]
+        self.assertEqual(e["ops"], [], "an agent's edit keeps no content")
+        item = self.by_id(e["id"])["items"][0]
+        self.assertEqual((item["label"], item["status"], [l["s"] for l in item["lines"]]),
+                         ("~/.config/tool/creds.conf", "changed", ["Only noted: the content is not stored"]))
+        for sha in self.git("rev-list", "--all").split():
+            self.assertNotIn("second", self.git("show", sha + ":.config/tool/creds.conf") if
+                             ".config/tool/creds.conf" in self.git("ls-tree", "-r", "--name-only", sha) else "")
+        plan = self.cli_json("undo", e["id"], "--dry-run")
+        self.assertEqual(plan["restore"], [])
+        self.assertEqual(plan["skipped"][0]["reason"], "only noted, no content stored")
+        groups = {g["id"]: g for g in self.cli_json("json")["baseline"]}
+        self.assertNotIn("creds.conf", json.dumps(groups.get("settings", {})))
+        self.assertNotIn("second", self.run_cli("reveal", e["id"]).stdout)
+
+    def test_clear_old_ops_of_note_only_files(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/tool/creds.conf")
+        old = [{"id": "claude-x@1", "kind": "agent", "start": "2026-01-02T10:00:00+01:00", "end": "2026-01-02T10:00:00+01:00",
+                "title": "T", "summary": "", "commits": [], "prompts": [], "commands": [], "notes": {},
+                "ops": [{"time": "2026-01-02T10:00:00+01:00", "path": conf, "kind": "write", "new": "pass = old\n"},
+                        {"time": "2026-01-02T10:00:00+01:00", "path": self.path(".config/x/y"), "kind": "write", "new": "y"}]}]
+        self.write(".local/share/omarchy-changes/entries.json", json.dumps(old))
+        self.write(".config/omarchy-changes/config.json", json.dumps({"private": {"note_only": ["~/.config/tool/creds.conf"]}}))
+        dry = self.cli_json("clear-ops", "--dry-run")
+        self.assertEqual((dry["entries"], dry["ops"], dry["dry_run"]), (1, 1, True))
+        self.assertIn("pass = old", json.dumps(self.stored()))
+        self.assertNotIn("pass = old", self.run_cli("json").stdout, "never shown, even before clearing")
+        self.assertEqual(self.cli_json("clear-ops")["ops"], 1)
+        self.assertNotIn("pass = old", json.dumps(self.stored()))
+        self.assertEqual(self.stored()[0]["ops"][1]["new"], "y")
+        self.assertEqual(self.cli_json("clear-ops")["ops"], 0)
+
     def test_context_for_other_agents(self):
         self.cli_json("setup", "--no-timer", "--no-claude-hook")
         conf = self.path(".config/hypr/hyprland.conf")

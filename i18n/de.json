@@ -164,5 +164,8 @@
   "backend.why.keyword": "eines deiner Stichwörter gefunden",
   "backend.why.context": "enthält Zeilen einer privaten Änderung",
   "backend.hint.amount": "Enthält Geldbeträge. Mit p wird der Eintrag privat.",
-  "backend.hidden.private": "Inhalt verborgen (private Pfad-Regel)"
+  "backend.noteOnly": "Nur vermerkt: Der Inhalt wird nicht gespeichert",
+  "backend.skip.noteOnly": "nur vermerkt, kein Inhalt gespeichert",
+  "backend.hidden.private": "Inhalt verborgen (private Pfad-Regel)",
+  "backend.clearOps.note": "Ältere Stände dieser Dateien stehen weiter im Verlauf des Protokolls (%1 gespeicherte Stände). Dort löschen geht noch nicht."
 }
