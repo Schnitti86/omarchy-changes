@@ -148,5 +148,21 @@
   "backend.notify.body": {
     "one": "%1 file restored: %2",
     "other": "%1 files restored: %2"
-  }
+  },
+  "backend.private.title": "Private change",
+  "backend.private.titleFiles": {
+    "one": "Private change · %1 file",
+    "other": "Private change · %1 files"
+  },
+  "backend.why.manual": "set by you",
+  "backend.why.path": "path rule %1",
+  "backend.why.iban": "IBAN found",
+  "backend.why.card": "card number found",
+  "backend.why.pem": "private key found",
+  "backend.why.token": "access token found",
+  "backend.why.secret": "password or key found",
+  "backend.why.keyword": "one of your keywords found",
+  "backend.why.context": "contains lines of a private change",
+  "backend.hint.amount": "Contains amounts of money. Press p to make it private.",
+  "backend.hidden.private": "Content hidden (private path rule)"
 }

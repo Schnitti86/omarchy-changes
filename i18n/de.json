@@ -148,5 +148,21 @@
   "backend.notify.body": {
     "one": "%1 Datei zurückgesetzt: %2",
     "other": "%1 Dateien zurückgesetzt: %2"
-  }
+  },
+  "backend.private.title": "Private Änderung",
+  "backend.private.titleFiles": {
+    "one": "Private Änderung · %1 Datei",
+    "other": "Private Änderung · %1 Dateien"
+  },
+  "backend.why.manual": "von dir festgelegt",
+  "backend.why.path": "Pfad-Regel %1",
+  "backend.why.iban": "IBAN gefunden",
+  "backend.why.card": "Kartennummer gefunden",
+  "backend.why.pem": "privater Schlüssel gefunden",
+  "backend.why.token": "Zugangsschlüssel gefunden",
+  "backend.why.secret": "Passwort oder Schlüssel gefunden",
+  "backend.why.keyword": "eines deiner Stichwörter gefunden",
+  "backend.why.context": "enthält Zeilen einer privaten Änderung",
+  "backend.hint.amount": "Enthält Geldbeträge. Mit p wird der Eintrag privat.",
+  "backend.hidden.private": "Inhalt verborgen (private Pfad-Regel)"
 }
