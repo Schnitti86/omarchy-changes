@@ -1788,7 +1788,10 @@ def auto():
     if agent_busy() and "--force" not in sys.argv:
         return
     if purge_pending():
-        purge_tool().repair_now(sys.modules[__name__])
+        try:
+            purge_tool().repair_now(sys.modules[__name__])
+        except (OSError, RuntimeError, ValueError) as err:
+            print(f"omarchy-changes: repairing an interrupted purge failed: {err}", file=sys.stderr)
     with Lock():
         touched = commit_and_attribute("Manual changes")
     for eid in touched:

@@ -1757,12 +1757,21 @@ def _abort_test(step, outcome):
             self.assertEqual(self.run_cli("checkpoint", "Meanwhile").stdout.strip(), "unchanged")
             self.assertFalse(self.cli_json("undo", ids["A"])["ok"])
             self.assertFalse(self.cli_json("purge", ids["X"], "--dry-run")["ok"])
-        res = self.cli_json("purge", "--repair")
-        self.assertEqual(res["repaired"], outcome)
-        self.assertFalse(os.path.exists(self.path(DATA_REL + "/purge-journal.json")))
+        if step == "refs":
+            # The timer repairs on its own, then records what waited.
+            r = self.run_cli("auto", "--force")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.exists(self.path(DATA_REL + "/purge-journal.json")))
+            self.assertEqual(self.git("rev-parse", "HEAD~1").strip(), head)
+            self.assertEqual(len(self.stored()), len(json.loads(log)) + 1)
+        else:
+            res = self.cli_json("purge", "--repair")
+            self.assertEqual(res["repaired"], outcome)
+            self.assertFalse(os.path.exists(self.path(DATA_REL + "/purge-journal.json")))
+            if outcome in ("nothing", "rolled_back"):
+                self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+                self.assertEqual(self.read(DATA_REL + "/entries.json"), log)
         if outcome in ("nothing", "rolled_back"):
-            self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
-            self.assertEqual(self.read(DATA_REL + "/entries.json"), log)
             self.assertTrue(self.grep_all(IBAN_TEXT))
             self.assertTrue(self.cli_json("purge", ids["X"])["ok"])
         self.assertEqual(self.grep_all(IBAN_TEXT), [])
