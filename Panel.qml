@@ -163,6 +163,8 @@ Panel {
     shownPrivate = ({})
     undoPlan = null
     undoResult = null
+    deletePlan = null
+    deleteResult = null
     root.controller.hide()
   }
   function toggle() {
@@ -226,6 +228,7 @@ Panel {
   }
 
   function activateCursor() {
+    if (deletePlan) return
     if (undoPlan) { confirmUndo(); return }
     if (!cursorId) return
     toggleOpen("e:" + cursorId, level >= 2)
@@ -250,6 +253,7 @@ Panel {
     if (undoBusy) return
     undoResult = null
     undoPlan = null
+    deletePlan = null
     undoBusy = true
     undoProc.dry = true
     undoProc.command = backendCommand(["undo", String(id), "--dry-run"])
@@ -286,6 +290,101 @@ Panel {
         }
       }
     }
+  }
+
+  // ---- Delete: forget an entry, or forget it and purge the lines it added.
+  // A dry run of both first (shown as a preview in the card), then the real one.
+  property var deletePlan: null
+  property var deleteResult: null
+  property bool deleteBusy: false
+  property string deleteWaiting: ""     // entry id while the preview is being made
+  property string deleteChoice: "forget" // "forget" | "purge"
+  property string deleteMessage: ""
+  readonly property bool canPurge: !!deletePlan && !!deletePlan.purge && deletePlan.purge.ok === true
+
+  function deleteCursor() {
+    var e = entryById(cursorId)
+    if (!e) return
+    var m = Object.assign({}, opens)
+    m["e:" + e.id] = true
+    opens = m
+    planDelete(e.id)
+  }
+  function planDelete(id) {
+    if (deleteBusy || !id) return
+    undoPlan = null
+    deletePlan = null
+    deleteResult = null
+    deleteChoice = "forget"
+    deleteBusy = true
+    deleteWaiting = String(id)
+    deleteProc.dry = true
+    deleteProc.command = backendCommand(["forget", String(id), "--purge", "--dry-run"])
+    deleteProc.running = true
+  }
+  function toggleDeleteChoice() {
+    if (deletePlan) deleteChoice = deleteChoice === "forget" && canPurge ? "purge" : "forget"
+  }
+  function confirmDelete() {
+    if (deleteBusy || !deletePlan) return
+    deleteBusy = true
+    deleteWaiting = String(deletePlan.id)
+    deleteProc.dry = false
+    deleteProc.purged = deleteChoice === "purge" && canPurge
+    deleteProc.command = backendCommand(["forget", String(deletePlan.id)].concat(deleteProc.purged ? ["--purge"] : []))
+    deleteProc.running = true
+  }
+  function cancelDelete() {
+    deletePlan = null
+  }
+  // What the panel keeps of an entry (fetched lines, open states) goes with
+  // it. A purge changes other entries too: then all fetched lines go.
+  function dropCaches(id, all) {
+    var d = Object.assign({}, details), s = Object.assign({}, shownPrivate), r = Object.assign({}, revealed), o = Object.assign({}, opens)
+    delete d[detailsKey(id)]
+    delete s[id]
+    for (var k in r) if (all || k.indexOf(id + "/") === 0) delete r[k]
+    for (var k2 in o) if (k2 === "e:" + id || k2.indexOf("i:" + id + "/") === 0) delete o[k2]
+    details = all ? ({}) : d
+    shownPrivate = s
+    revealed = r
+    opens = o
+  }
+
+  Process {
+    id: deleteProc
+    property bool dry: true
+    property bool purged: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.deleteBusy = false
+        var id = root.deleteWaiting
+        root.deleteWaiting = ""
+        var res = null
+        try { res = JSON.parse(String(text || "")) } catch (e) { res = null }
+        if (!res || typeof res !== "object") res = { ok: false, error: "" }
+        if (!res.id) res.id = id
+        if (deleteProc.dry && res.ok) {
+          root.deletePlan = res
+          return
+        }
+        root.deletePlan = null
+        if (!deleteProc.dry && res.ok) {
+          root.dropCaches(id, deleteProc.purged)
+          root.deleteMessage = strings.t(deleteProc.purged ? "delete.donePurged" : "delete.done")
+          deleteMessageTimer.restart()
+        } else {
+          root.deleteResult = res
+        }
+        root.refresh()
+      }
+    }
+  }
+  Timer {
+    id: deleteMessageTimer
+    interval: 6000
+    onTriggered: root.deleteMessage = ""
   }
 
   // Counts unseen entries straight from the stored log, without the full
@@ -511,6 +610,12 @@ Panel {
     function planUndo(id: string): void { root.planUndo(id) }
     function confirmUndo(): void { root.confirmUndo() }
     function cancelUndo(): void { root.cancelUndo() }
+    function planDelete(id: string): void { root.planDelete(id) }
+    function confirmDelete(choice: string): void {
+      root.deleteChoice = choice === "purge" && root.canPurge ? "purge" : "forget"
+      root.confirmDelete()
+    }
+    function cancelDelete(): void { root.cancelDelete() }
     function showFilter(f: string): void {
       root.setFilter(["agent", "manual", "system"].indexOf(f) >= 0 || /^agent:[a-z][a-z0-9-]{0,19}$/.test(f) ? f : "all")
     }
@@ -531,11 +636,11 @@ Panel {
       id: keys
       anchors.fill: parent
       implicitHeight: header.implicitHeight + Style.space(12) + body.implicitHeight
-      onCloseRequested: root.undoPlan ? root.cancelUndo() : root.close()
+      onCloseRequested: root.deletePlan ? root.cancelDelete() : root.undoPlan ? root.cancelUndo() : root.close()
       onActivateRequested: function(modifiers) { if (root.view === "history") root.activateCursor() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
-        if (root.view === "history" && dy !== 0 && !root.undoPlan) { root.moveCursor(dy); return }
+        if (root.view === "history" && dy !== 0 && !root.undoPlan && !root.deletePlan) { root.moveCursor(dy); return }
         flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, flick.contentY + dy * Style.space(80)))
       }
       onTextKey: function(t, modifiers) {
@@ -548,6 +653,9 @@ Panel {
         else if (t === "r") root.refresh()
         else if (t === "u" && root.view === "history") root.undoCursor()
         else if (t === "p" && root.view === "history") root.markCursor()
+        else if (t === "d" && root.view === "history") root.deleteCursor()
+        else if (t === "t" && root.deletePlan) root.toggleDeleteChoice()
+        else if (t === "y" && root.deletePlan) root.confirmDelete()
         else if (t === "y" && root.undoPlan) root.confirmUndo()
       }
 
@@ -635,6 +743,13 @@ Panel {
         Txt {
           text: root.view === "history" ? strings.t("hint") : strings.t("hint.original")
           dim: 2.2
+          font.pixelSize: Style.font.caption
+        }
+
+        Txt {
+          visible: root.deleteMessage !== ""
+          text: "\u{F012C}  " + root.deleteMessage
+          color: Commons.Color.accent
           font.pixelSize: Style.font.caption
         }
 

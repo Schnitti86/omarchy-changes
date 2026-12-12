@@ -49,6 +49,33 @@ Item {
 
   readonly property var plan: panel && panel.undoPlan && panel.undoPlan.id === entry.id ? panel.undoPlan : null
   readonly property var result: panel && panel.undoResult && panel.undoResult.id === entry.id ? panel.undoResult : null
+  readonly property var dplan: panel && panel.deletePlan && panel.deletePlan.id === entry.id ? panel.deletePlan : null
+  readonly property var dresult: panel && panel.deleteResult && panel.deleteResult.id === entry.id ? panel.deleteResult : null
+  readonly property bool purging: !!dplan && panel.deleteChoice === "purge"
+  // The preview of a purge: what it takes out, which other entries change.
+  readonly property var purgePlan: dplan && dplan.purge ? dplan.purge : null
+  readonly property var purgeOthers: {
+    var out = []
+    var list = purgePlan && purgePlan.ok ? purgePlan.entries || [] : []
+    for (var i = 0; i < list.length; i++) if (list[i].id !== entry.id) out.push(list[i])
+    return out
+  }
+  // Still there afterwards: the agent's own log, summaries sent, copies of the log.
+  readonly property var leftovers: {
+    var out = []
+    if (!dplan || !catalog) return out
+    var r = dplan.remains || {}
+    var logs = r.transcripts || []
+    for (var i = 0; i < logs.length && i < 3; i++) out.push(catalog.t("delete.transcript").arg(logs[i]))
+    var p = purging && purgePlan ? purgePlan.remains || {} : {}
+    var sent = Math.max(r.summaries_sent || 0, p.summaries_sent || 0)
+    if (sent > 0) out.push(catalog.tn("delete.summaries", sent).arg(Commons.I18n.formatNumber(sent)))
+    if ((p.agent_logs || []).length > 0) out.push(catalog.t("delete.agentLogs").arg(p.agent_logs.join(", ")))
+    var b = []
+    for (var j = 0; j < (p.backups || []).length; j++) b.push(p.backups[j].folder)
+    if (b.length > 0) out.push(catalog.t("delete.backups").arg(b.join(", ")))
+    return out
+  }
   readonly property bool needsPassword: {
     var r = plan ? plan.restore || [] : []
     for (var i = 0; i < r.length; i++) if (r[i].root) return true
@@ -326,10 +353,10 @@ Item {
       }
 
       Row {
-        visible: !card.entry.undone && !card.plan
+        visible: !card.plan && !card.dplan
         spacing: Style.space(10)
         Button {
-          visible: !!card.entry.undoable
+          visible: !!card.entry.undoable && !card.entry.undone
           bordered: true
           text: card.catalog ? card.catalog.t("undo.button") : ""
           iconText: "\u{F054C}"
@@ -339,7 +366,7 @@ Item {
           onClicked: card.panel.planUndo(card.entry.id)
         }
         Txt {
-          visible: !card.entry.undoable && card.fileCount > 0 && card.entry.kind !== "system"
+          visible: !card.entry.undoable && !card.entry.undone && card.fileCount > 0 && card.entry.kind !== "system"
           text: card.catalog ? card.catalog.t("undo.unavailable") : ""
           dim: 2
           font.pixelSize: Style.font.caption
@@ -353,6 +380,171 @@ Item {
           iconSize: Style.font.bodySmall
           onClicked: if (card.panel) card.panel.markEntry(card.entry.id, !card.isPrivate)
         }
+        // Same as the key d.
+        Button {
+          text: card.catalog ? card.catalog.t("delete.button") : ""
+          iconText: "\u{F0A7A}"
+          fontSize: Style.font.caption
+          iconSize: Style.font.bodySmall
+          enabled: card.panel && !card.panel.deleteBusy
+          onClicked: if (card.panel) card.panel.planDelete(card.entry.id)
+        }
+      }
+
+      Txt {
+        visible: !!card.panel && card.panel.deleteWaiting === card.entry.id && !card.dplan
+        text: card.catalog && visible ? "\u{F0450}  " + card.catalog.t("delete.checking") : ""
+        dim: 1.7
+        font.pixelSize: Style.font.caption
+        font.italic: true
+      }
+
+      // ---- Delete: forget, or forget and purge; a preview first.
+      Rectangle {
+        visible: !!card.dplan
+        width: parent.width
+        height: visible ? dconfirm.implicitHeight + Style.space(20) : 0
+        radius: Style.space(8)
+        color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.07)
+        border.width: Style.spacing.hairline
+        border.color: Qt.rgba(Commons.Color.urgent.r, Commons.Color.urgent.g, Commons.Color.urgent.b, 0.45)
+
+        Column {
+          id: dconfirm
+          x: Style.space(12)
+          y: Style.space(10)
+          width: parent.width - Style.space(24)
+          spacing: Style.space(6)
+
+          Txt {
+            text: card.catalog ? card.catalog.t("delete.ask") : ""
+            font.bold: true
+          }
+          Row {
+            spacing: Style.space(8)
+            Button {
+              bordered: true
+              selected: !card.purging
+              active: !card.purging
+              text: card.catalog ? card.catalog.t("delete.forget") : ""
+              fontSize: Style.font.caption
+              onClicked: if (card.panel) card.panel.deleteChoice = "forget"
+            }
+            Button {
+              bordered: true
+              selected: card.purging
+              active: card.purging
+              enabled: !!card.panel && card.panel.canPurge
+              text: card.catalog ? card.catalog.t("delete.purge") : ""
+              fontSize: Style.font.caption
+              onClicked: if (card.panel) card.panel.deleteChoice = "purge"
+            }
+          }
+          Txt {
+            width: dconfirm.width
+            text: card.catalog ? card.catalog.t("delete.forgetText") : ""
+            wrapMode: Text.Wrap
+            dim: 1.3
+            font.pixelSize: Style.font.caption
+          }
+          Txt {
+            visible: !!card.purgePlan && card.purgePlan.ok === true
+            width: dconfirm.width
+            text: !card.catalog || !visible ? ""
+                  : card.catalog.tn("delete.purgeText", card.purgePlan.lines || 0)
+                      .arg(Commons.I18n.formatNumber(card.purgePlan.lines || 0))
+                      .arg(Commons.I18n.formatNumber(card.purgePlan.blobs || 0))
+                      .arg(Commons.I18n.formatNumber(card.purgePlan.commits || 0))
+            wrapMode: Text.Wrap
+            color: card.purging ? Commons.Color.urgent : Commons.Color.popups.text
+            opacity: card.purging ? 1 : 0.6
+            font.pixelSize: Style.font.caption
+          }
+          Txt {
+            visible: card.purging && card.purgeOthers.length > 0
+            width: dconfirm.width
+            text: card.catalog && visible ? card.catalog.tn("delete.changes", card.purgeOthers.length).arg(Commons.I18n.formatNumber(card.purgeOthers.length)) : ""
+            wrapMode: Text.Wrap
+            color: Commons.Color.urgent
+            font.pixelSize: Style.font.caption
+          }
+          Repeater {
+            model: card.purging ? card.purgeOthers.slice(0, 6) : []
+            Txt {
+              required property var modelData
+              width: dconfirm.width
+              text: "–  " + modelData.title + "  ·  " + (modelData.paths || []).join(", ")
+              elide: Text.ElideRight
+              dim: 1.5
+              font.pixelSize: Style.font.caption
+            }
+          }
+          Txt {
+            visible: !!card.purgePlan && card.purgePlan.ok !== true
+            width: dconfirm.width
+            text: card.catalog && visible
+                  ? card.catalog.t("delete.cannotPurge").arg((card.purgePlan.error || "") + ((card.purgePlan.files || []).length > 0 ? " (" + card.purgePlan.files.slice(0, 4).join(", ") + ")" : ""))
+                  : ""
+            wrapMode: Text.Wrap
+            dim: 1.7
+            font.pixelSize: Style.font.caption
+            font.italic: true
+          }
+          Txt {
+            visible: card.leftovers.length > 0
+            text: card.catalog ? card.catalog.t("delete.remains") : ""
+            dim: 1.4
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          Repeater {
+            model: card.leftovers
+            Txt {
+              required property var modelData
+              width: dconfirm.width
+              text: "•  " + modelData
+              wrapMode: Text.Wrap
+              dim: 1.7
+              font.pixelSize: Style.font.caption
+            }
+          }
+          Txt {
+            width: dconfirm.width
+            text: card.catalog ? card.catalog.t("delete.keys") : ""
+            dim: 1.9
+            font.pixelSize: Style.font.caption
+            font.italic: true
+          }
+          Row {
+            spacing: Style.space(10)
+            topPadding: Style.space(4)
+            Button {
+              bordered: true
+              active: true
+              text: card.catalog ? card.catalog.t(card.purging ? "delete.confirmPurge" : "delete.confirmForget") : ""
+              iconText: "\u{F0A7A}"
+              fontSize: Style.font.caption
+              iconSize: Style.font.bodySmall
+              enabled: card.panel && !card.panel.deleteBusy
+              onClicked: card.panel.confirmDelete()
+            }
+            Button {
+              bordered: true
+              text: card.catalog ? card.catalog.t("delete.cancel") : ""
+              fontSize: Style.font.caption
+              onClicked: card.panel.cancelDelete()
+            }
+          }
+        }
+      }
+
+      Txt {
+        visible: !!card.dresult
+        width: parent.width
+        wrapMode: Text.Wrap
+        text: !card.dresult || !card.catalog ? "" : "\u{F05D6}  " + (card.dresult.error || card.catalog.t("delete.failed"))
+        color: Commons.Color.urgent
+        font.pixelSize: Style.font.caption
       }
 
       Rectangle {
