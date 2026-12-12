@@ -47,9 +47,18 @@ Item {
     return false
   }
 
+  // Who made it. Entries from before schema 2 may have no "agent".
+  readonly property var agentInfo: entry.agent || ({})
+  readonly property string whoText: {
+    if (!catalog) return ""
+    if (entry.kind !== "agent") return catalog.t("kind." + (entry.kind || "system"))
+    var who = agentInfo.label || catalog.t("kind.agent")
+    return agentInfo.modelLabel ? who + " · " + agentInfo.modelLabel : who
+  }
+
   function kindIcon(k) {
     if (entry.undoes) return "\u{F054C}"
-    if (k === "agent") return "\u{F167A}"
+    if (k === "agent") return panel ? panel.agentIcon(agentInfo.name || "") : "\u{F167A}"
     if (k === "manual") return "\u{F06BC}"
     return "\u{F08BB}"
   }
@@ -62,11 +71,15 @@ Item {
 
   function metaText() {
     if (!catalog) return ""
-    var parts = [catalog.t("kind." + (entry.kind || "system"))]
+    var parts = [whoText]
     if ((entry.steps || 0) > 1) parts.push(catalog.t("step").arg(Commons.I18n.formatNumber(entry.step)).arg(Commons.I18n.formatNumber(entry.steps)))
     var a = timeText(entry.start), b = timeText(entry.end)
     parts.push(b && b !== a ? a + "–" + b : a)
     if (fileCount > 0) parts.push(catalog.tn("files", fileCount).arg(Commons.I18n.formatNumber(fileCount)))
+    var subs = agentInfo.subagents || 0
+    if (subs > 0) parts.push(catalog.tn("subagents", subs).arg(Commons.I18n.formatNumber(subs)))
+    var more = agentInfo.models || []
+    if (more.length > 0) parts.push(catalog.t("models.also").arg(more.join(", ")))
     return parts.join("  ·  ")
   }
 
@@ -165,6 +178,15 @@ Item {
         anchors.topMargin: Style.space(2)
         spacing: Style.space(8)
 
+        // The agent and its model, short: "Opus 5.5".
+        Txt {
+          visible: card.entry.kind === "agent" && text !== ""
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.agentInfo.modelLabel || card.agentInfo.label || ""
+          color: card.kindColor
+          opacity: 0.8
+          font.pixelSize: Style.font.caption
+        }
         Rectangle {
           visible: card.fresh
           width: freshText.implicitWidth + Style.space(10)

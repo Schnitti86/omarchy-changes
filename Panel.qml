@@ -43,7 +43,7 @@ Panel {
   property bool failed: false
   property string view: "history"     // "history" | "original"
   property int level: 1                // 1 brief, 2 medium, 3 full
-  property string filter: "all"        // "all" | "agent" | "manual" | "system"
+  property string filter: "all"        // "all" | "agent" | "agent:<name>" | "manual" | "system"
 
   // Per-entry and per-item overrides of the level, and revealed secrets.
   property var opens: ({})
@@ -244,15 +244,54 @@ Panel {
     unseen = root.opened ? 0 : n
   }
 
+  // Entries from before schema 2 may have no "agent": they count as their kind.
+  function entryKind(e) { return e.kind === "agent" || e.kind === "manual" ? e.kind : "system" }
+  function entryAgent(e) { return e.agent && e.agent.name ? String(e.agent.name) : "" }
+  function matchesFilter(e, f) {
+    if (f === "all") return true
+    if (f.indexOf("agent:") === 0) return entryKind(e) === "agent" && entryAgent(e) === f.slice(6)
+    return entryKind(e) === f
+  }
+  readonly property bool agentFilter: filter === "agent" || filter.indexOf("agent:") === 0
+
   readonly property var counts: {
     var c = { all: 0, agent: 0, manual: 0, system: 0 }
     var entries = log && log.entries ? log.entries : []
     for (var i = 0; i < entries.length; i++) {
       c.all++
-      var k = entries[i].kind === "agent" || entries[i].kind === "manual" ? entries[i].kind : "system"
-      c[k]++
+      c[entryKind(entries[i])]++
     }
     return c
+  }
+
+  // The agents in the log, most changes first: [{ name, label, count }].
+  readonly property var agents: {
+    var by = {}
+    var out = []
+    var entries = log && log.entries ? log.entries : []
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i]
+      if (entryKind(e) !== "agent") continue
+      var n = entryAgent(e) || "unknown"
+      if (!by[n]) {
+        by[n] = { name: n, label: (e.agent && e.agent.label) || n, count: 0 }
+        out.push(by[n])
+      }
+      by[n].count++
+    }
+    out.sort(function(a, b) { return b.count - a.count })
+    return out
+  }
+  readonly property var filterOrder: {
+    var out = ["all", "agent"]
+    if (agents.length > 1) for (var i = 0; i < agents.length; i++) out.push("agent:" + agents[i].name)
+    return out.concat(["manual", "system"])
+  }
+  function agentIcon(name) {
+    if (name === "claude") return "\u{F0AF0}"
+    if (name === "grok") return "\u{F0AF4}"
+    if (name === "pi") return "\u{F0AFD}"
+    return "\u{F167A}"
   }
 
   // History grouped by day, newest first, after the filter.
@@ -265,8 +304,7 @@ Panel {
     function same(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate() }
     for (var i = 0; i < entries.length; i++) {
       var e = entries[i]
-      var k = e.kind === "agent" || e.kind === "manual" ? e.kind : "system"
-      if (filter !== "all" && k !== filter) continue
+      if (!matchesFilter(e, filter)) continue
       var d = new Date(e.start)
       var label = isNaN(d.getTime()) ? "–"
         : same(d, today) ? strings.t("today") + " · " + d.toLocaleDateString(loc, strings.t("format.day"))
@@ -283,9 +321,13 @@ Panel {
     var d = new Date(log.install)
     var since = isNaN(d.getTime()) ? "" : d.toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), strings.t("format.date"))
     var files = log.stats ? log.stats.files || 0 : 0
-    return strings.t("stats").arg(since)
+    var text = strings.t("stats").arg(since)
       .arg(strings.tn("entries", counts.all).arg(Commons.I18n.formatNumber(counts.all)))
       .arg(strings.tn("files", files).arg(Commons.I18n.formatNumber(files)))
+    // Changes per agent: brand names and numbers, nothing to translate.
+    for (var i = 0; i < agents.length; i++)
+      text += "  ·  " + agentIcon(agents[i].name) + " " + agents[i].label + " " + Commons.I18n.formatNumber(agents[i].count)
+    return text
   }
 
   property Flickable scroll: null
@@ -380,7 +422,9 @@ Panel {
     function planUndo(id: string): void { root.planUndo(id) }
     function confirmUndo(): void { root.confirmUndo() }
     function cancelUndo(): void { root.cancelUndo() }
-    function showFilter(f: string): void { root.setFilter(["agent", "manual", "system"].indexOf(f) >= 0 ? f : "all") }
+    function showFilter(f: string): void {
+      root.setFilter(["agent", "manual", "system"].indexOf(f) >= 0 || /^agent:[a-z][a-z0-9-]{0,19}$/.test(f) ? f : "all")
+    }
   }
 
   KeyboardPanel {
@@ -409,7 +453,7 @@ Panel {
         if (t === "1" || t === "2" || t === "3") root.setLevel(Number(t))
         else if (t === "v") root.setView(root.view === "history" ? "original" : "history")
         else if (t === "f") {
-          var order = ["all", "agent", "manual", "system"]
+          var order = root.filterOrder
           root.setFilter(order[(order.indexOf(root.filter) + 1) % order.length])
         }
         else if (t === "r") root.refresh()
@@ -471,10 +515,29 @@ Panel {
           spacing: Style.space(6)
           options: [
             { value: "all", label: strings.t("filter.all") + "  " + root.counts.all },
-            { value: "agent", label: "\u{F167A}  " + strings.t("kind.agent") + "  " + root.counts.agent },
+            { value: "agent", label: "\u{F167A}  " + strings.t("filter.agents") + (root.agents.length > 1 ? " \u{F0140}" : "")
+                                     + "  " + root.counts.agent },
             { value: "manual", label: "\u{F06BC}  " + strings.t("kind.manual") + "  " + root.counts.manual },
             { value: "system", label: "\u{F08BB}  " + strings.t("kind.system") + "  " + root.counts.system }
           ]
+          value: root.agentFilter ? "agent" : root.filter
+          onChanged: function(v) { root.setFilter(v) }
+        }
+
+        // Under "Agents": one button per agent, when there is more than one.
+        ButtonGroup {
+          visible: root.view === "history" && root.agentFilter && root.agents.length > 1
+          x: Style.space(12)
+          focusable: false
+          fontSize: Style.font.caption
+          spacing: Style.space(6)
+          options: {
+            var out = [{ value: "agent", label: strings.t("filter.allAgents") + "  " + root.counts.agent }]
+            for (var i = 0; i < root.agents.length; i++)
+              out.push({ value: "agent:" + root.agents[i].name,
+                         label: root.agentIcon(root.agents[i].name) + "  " + root.agents[i].label + "  " + root.agents[i].count })
+            return out
+          }
           value: root.filter
           onChanged: function(v) { root.setFilter(v) }
         }

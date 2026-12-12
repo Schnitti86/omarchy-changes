@@ -37,6 +37,8 @@
     "other": "%1 Dateien"
   },
   "filter.all": "Alle",
+  "filter.agents": "Agenten",
+  "filter.allAgents": "Alle Agenten",
   "hint.original": "Dein heutiger Stand gegenüber der frischen Installation · 1 2 3 Detailstufe · v Ansicht",
   "emptyFilter": "Keine Änderungen in diesem Filter.",
   "tooltip.unseen": {
@@ -61,6 +63,11 @@
   "undo.password": "Für Systemdateien (󰍁) fragt Omarchy einmal nach deinem Passwort; brichst du ab, bleibt alles, wie es ist.",
   "undo.confirmPassword": "Ja, rückgängig machen (Passwort)",
   "step": "Auftrag %1 von %2 der Sitzung",
+  "subagents": {
+    "one": "%1 Unteragent",
+    "other": "%1 Unteragenten"
+  },
+  "models.also": "auch %1",
   "format.day": "dddd, d. MMMM",
   "format.dayYear": "dddd, d. MMMM yyyy",
   "format.date": "d. MMMM yyyy",

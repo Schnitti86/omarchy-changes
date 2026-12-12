@@ -37,6 +37,8 @@
     "other": "%1 files"
   },
   "filter.all": "All",
+  "filter.agents": "Agents",
+  "filter.allAgents": "All agents",
   "hint.original": "Today's state compared to the fresh install · 1 2 3 detail · v view",
   "emptyFilter": "No changes in this filter.",
   "tooltip.unseen": {
@@ -61,6 +63,11 @@
   "undo.password": "System files (󰍁) need your password once; cancel and nothing changes.",
   "undo.confirmPassword": "Yes, undo (password)",
   "step": "request %1 of %2 in this session",
+  "subagents": {
+    "one": "%1 subagent",
+    "other": "%1 subagents"
+  },
+  "models.also": "also %1",
   "format.day": "dddd, MMMM d",
   "format.dayYear": "dddd, MMMM d, yyyy",
   "format.date": "MMMM d, yyyy",
