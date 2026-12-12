@@ -175,8 +175,14 @@ checkpoint / undo ─────┘        │                    repo/        
 
 ## Limits
 
-- Per-request entries exist for Claude Code only. Changes by other agents are
-  recorded by the timer as "by hand", without the request.
+- Per-request entries exist for Claude Code only. Grok runs the Stop hook in
+  `~/.claude/settings.json` too and is recognized: its changes are recorded
+  as soon as a Grok turn ends, but as "by hand", without the request or the
+  model, and its transcript is not read yet. Changes by other agents are
+  recorded by the timer as "by hand".
+- While Claude Code and Grok work at the same time, a file neither names (one
+  changed by a script, say) can still end up in the Claude Code entry.
+- The log does not record which model made a change.
 - Undo restores files. It does not uninstall packages or reverse commands that
   ran (a Bluetooth pairing, say), and says so in the preview.
 - A plugin or folder that is a git repository of its own is recorded by its
