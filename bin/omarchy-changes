@@ -31,6 +31,14 @@ the plugin folder and is found by the panel through its own path.
                                   never request texts or private entries
   omarchy-changes scan [--dry-run]     check every entry again for private content
   omarchy-changes clear-ops [--dry-run]  drop stored content of note-only files from older entries
+  omarchy-changes forget ID [--purge] [--dry-run]
+                                  drop an entry from the log for good (request, commands,
+                                  summary); --purge also purges the lines it added
+  omarchy-changes forget [--before DATE|30d] [--agent NAME] [--private] [--dry-run]
+                                  forget every entry that matches all of the filters
+  omarchy-changes purge ID | --text TEXT | --path PATH [--dry-run] [--forget]
+                                  remove content from every stored state of every file;
+                                  see bin/omarchy-changes-purge (a file of its own)
 
 Used by the timer, the hooks and the panel:
   omarchy-changes auto            timer entry point: record manual changes
@@ -49,7 +57,8 @@ Everything stays on this machine in ~/.local/share/omarchy-changes (mode 700).
 Secrets are stored as they are, shown masked by the panel, and masked before
 any text is handed to a summarizer. Private entries are never summarized and
 stay hidden in the panel until opened on purpose. What is tracked, and whether summaries are
-written at all, is set in ~/.config/omarchy-changes/config.json (see README).
+written at all, is set in ~/.config/omarchy-changes/config.json (see README). Purging content
+from the history lives in omarchy-changes-purge next to this file; the hook never loads it.
 """
 
 import collections
@@ -86,6 +95,9 @@ STATE_REL = os.path.relpath(STATE, HOME)
 BIN_LINK = os.path.join(HOME, ".local/bin/omarchy-changes")
 UNIT_DIR = os.path.join(HOME, ".config/systemd/user")
 CLAUDE_SETTINGS = os.path.join(HOME, ".claude/settings.json")
+TOMBSTONES = os.path.join(DATA, "tombstones.json")
+PURGE_JOURNAL = os.path.join(DATA, "purge-journal.json")
+PURGE_TOOL = os.path.join(os.path.dirname(SELF), "omarchy-changes-purge")
 
 # Paths under $HOME that are versioned by default. Anything else (browser
 # profiles, caches, histories, documents) is deliberately left out. Add your
@@ -783,7 +795,10 @@ def write_state():
 
 
 def snapshot(message):
-    """Commit tracked files; return the new commit id or None if nothing changed."""
+    """Commit tracked files; return the new commit id or None if nothing
+    changed (or while an interrupted purge waits to be repaired)."""
+    if purge_pending():
+        return None
     ensure_repo()
     write_exclude()
     note_only_switch()
@@ -1439,16 +1454,25 @@ def turn_entry(entries, agent, sid, turn, prompt_id, tp, t):
     if e:
         return e
     key = re.sub(r"[^0-9]", "", (turn or iso(t)))[:14]
-    eid = f"{agent}-{sid}@{key}"
+    base = eid = f"{agent}-{sid}@{key}"
+    tombs = load_tombstones()
+    gone = {x["id"] for x in tombs}
     n = 2
-    while find_entry(entries, eid):
-        eid = f"{agent}-{sid}@{key}-{n}"
+    while find_entry(entries, eid) or eid in gone:
+        eid = f"{base}-{n}"
         n += 1
     a = {"name": agent, "session": sid}
     if prompt_id:
         a["prompt_id"] = prompt_id
-    return new_entry(entries, eid, "agent", parse_time(turn) if turn else t, agent=a,
-                     session=sid, transcript=tp, turn=turn)
+    e = new_entry(entries, eid, "agent", parse_time(turn) if turn else t, agent=a,
+                  session=sid, transcript=tp, turn=turn)
+    if base in gone or any(x.get("agent") == agent and x.get("session") == sid and
+                           ((prompt_id and x.get("prompt_id") == prompt_id) or (turn and x.get("turn") == turn))
+                           for x in tombs):
+        # A late arrival of a forgotten request: its changes are kept in a
+        # fresh entry, but the request's text is never stored again.
+        e["after_forget"] = True
+    return e
 
 
 def new_entry(entries, eid, kind, t, agent=None, **extra):
@@ -1488,7 +1512,7 @@ def remember_prompt(e, key, turns):
     """Give an entry the text of its request when the request was read by an
     earlier Stop that changed nothing (turns.json keeps the latest one)."""
     text = turns.get("text:" + key)
-    if e.get("prompts") or not isinstance(text, str) or not text or turns.get(key) != e.get("turn"):
+    if e.get("prompts") or e.get("after_forget") or not isinstance(text, str) or not text or turns.get(key) != e.get("turn"):
         return
     p = {"time": e["turn"], "text": text[:600]}
     if e["agent"].get("prompt_id"):
@@ -1626,7 +1650,8 @@ def add_events(e, events, tracked_now):
     """Store a request's prompts, commands and untracked-file ops in its entry."""
     prompts, cmds, ops = split_events(events)
     known = {p["time"] for p in e.get("prompts", [])}
-    e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
+    if not e.get("after_forget"):
+        e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
     # Tracked files are in git; note-only files are never stored, only noted.
     e["ops"] = e.get("ops", []) + [o for o in ops if rel_home(o["path"]) not in tracked_now
                                    and not covered(rel_home(o["path"]), NOTE_ONLY)]
@@ -1643,6 +1668,11 @@ def commit_and_attribute(message, session=None, transcript=None, agent="claude",
     that one; what nobody names goes to `session` only if it was the only one
     making changes, else to an entry of its own ("by hand"). Must be called
     with the lock held. Returns the ids of the entries to summarize."""
+    if purge_pending():
+        # The history is half rewritten: record nothing until the purge is
+        # finished or rolled back (the changes stay on disk for later).
+        print("omarchy-changes: a purge was interrupted; run: omarchy-changes purge --repair", file=sys.stderr)
+        return []
     entries = load_entries()
     offsets = load_json(OFFSETS, {})
     turns = load_json(TURNS, {})
@@ -1679,7 +1709,7 @@ def commit_and_attribute(message, session=None, transcript=None, agent="claude",
                 remember_prompt(e, owner, turns)
                 mine = a.split(entries)[0]
                 note_agent(e, mine)
-                if owner != me:
+                if owner != me and not e.get("after_forget"):
                     # Its own Stop adds the rest later; the request is
                     # wanted now, for the title.
                     known = {p["time"] for p in e.get("prompts", [])}
@@ -1756,6 +1786,8 @@ def auto():
     """Timer: record manual changes, unless an agent session is busy."""
     if agent_busy() and "--force" not in sys.argv:
         return
+    if purge_pending():
+        purge_tool().repair_now(sys.modules[__name__])
     with Lock():
         touched = commit_and_attribute("Manual changes")
     for eid in touched:
@@ -2476,6 +2508,12 @@ def undo_plan(e):
         if note_only_of(f):
             skipped.append({"path": "~/" + note_only_of(f), "reason": tr("skip.noteOnly")})
             continue
+        if f in (e.get("purged") or []):
+            # Its stored states were rewritten by a purge: they are no longer
+            # the exact states before and after this entry.
+            skipped.append({"path": "/etc/" + f.split("state/etc/", 1)[1] if f.startswith(STATE_REL + "/etc/")
+                            else "~/" + f, "reason": tr("skip.purged")})
+            continue
         if f.startswith(STATE_REL + "/"):
             if f.endswith("packages.txt"):
                 skipped.append({"path": tr("packages"), "reason": tr("skip.packages")})
@@ -2635,6 +2673,8 @@ def undo(eid, dry):
             return {"ok": False, "error": tr("error.notFound")}
         if e.get("undone") and not dry:
             return {"ok": False, "error": tr("error.alreadyUndone")}
+        if purge_pending() and not dry:
+            return {"ok": False, "error": tr("error.purgePending")}
         actions, skipped = undo_plan(e)
         plan = {"ok": True, "id": eid, "title": shown_title(e),
                 "restore": [{"path": short(a["path"]), "action": a["action"], "root": a.get("root", False)} for a in actions],
@@ -2859,6 +2899,123 @@ def clear_ops(dry=False):
     return out
 
 
+# ---------------------------------------------------------------- forget
+
+def purge_pending():
+    """True while an interrupted purge waits to be finished or rolled back
+    (see omarchy-changes-purge): until then nothing records or rewrites."""
+    return os.path.exists(PURGE_JOURNAL)
+
+
+def purge_tool():
+    """The purge code, a file of its own, loaded only when it is needed."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("omarchy_changes_purge", PURGE_TOOL)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def load_tombstones():
+    """Forgotten entries: id, agent, session, request id and times, never
+    any content. A forgotten id is never used again."""
+    t = load_json(TOMBSTONES, [])
+    return [x for x in t if isinstance(x, dict) and isinstance(x.get("id"), str)] if isinstance(t, list) else []
+
+
+def tombstone(e, t):
+    a = e.get("agent") if isinstance(e.get("agent"), dict) else {}
+    out = {"id": e["id"], "agent": agent_name(e), "session": e.get("session") or a.get("session"),
+           "prompt_id": a.get("prompt_id"), "turn": e.get("turn"), "start": e.get("start"), "forgotten": iso(t)}
+    return {k: v for k, v in out.items() if v}
+
+
+def leftovers(entries):
+    """What still exists of entries after they leave the log: the agents' own
+    logs, and summaries already written by the summarizer (sent away)."""
+    logs = []
+    for e in entries:
+        tp = e.get("transcript")
+        if isinstance(tp, str) and tp and os.path.isfile(tp):
+            logs.append(short(tp))
+    sent = [e["id"] for e in entries if e.get("auto", True) and e.get("summary") and e.get("kind") != "system"]
+    return {"transcripts": _unique(logs)[:50], "summaries_sent": len(sent)}
+
+
+def forget_entries(entries, gone, t):
+    """Take `gone` out of `entries` (in place): repair the undo links of the
+    others, drop forgotten titles from theirs, add the tombstones. Call with
+    the lock held; the caller saves the entries. Returns the partners changed."""
+    ids = {e["id"] for e in gone}
+    titles = {e["id"]: e.get("title") or "" for e in gone}
+    by_id = {e["id"]: e for e in entries}
+    changed = set()
+    for x in entries:
+        if x["id"] in ids:
+            continue
+        # An undo entry is titled after what it undid, and so on up the chain.
+        seen, cur = set(), x.get("undoes")
+        while cur and cur not in seen:
+            seen.add(cur)
+            if cur in ids and len(titles[cur]) >= 3 and titles[cur] in (x.get("title") or ""):
+                x["title"] = x["title"].replace(titles[cur], tr("forgotten.title"))
+                changed.add(x["id"])
+            cur = (by_id.get(cur) or {}).get("undoes")
+        if x.get("undoes") in ids:
+            x.pop("undoes")
+            changed.add(x["id"])
+        if x.get("undone_by") in ids:
+            # It stays undone (that happened), only the link goes.
+            x.pop("undone_by")
+            changed.add(x["id"])
+    tombs = load_tombstones() + [tombstone(e, t) for e in gone]
+    save_json(TOMBSTONES, tombs)
+    # The request text an earlier Stop kept for a session (turns.json).
+    turns = load_json(TURNS, {})
+    if isinstance(turns, dict):
+        n = len(turns)
+        for e in gone:
+            key = skey(agent_name(e), e.get("session") or "")
+            if e.get("turn") and turns.get(key) == e.get("turn"):
+                turns.pop("text:" + key, None)
+        if len(turns) != n:
+            save_json(TURNS, turns)
+    entries[:] = [e for e in entries if e["id"] not in ids]
+    return sorted(changed)
+
+
+def forget(ids=None, before=None, agent=None, private=False, dry=False):
+    """Forget entries: one by id, or all that match every filter given."""
+    with Lock():
+        if purge_pending():
+            return {"ok": False, "error": tr("error.purgePending")}
+        entries = load_entries()
+        if ids:
+            gone = [e for e in entries if e["id"] in ids]
+            if not gone:
+                return {"ok": False, "id": ids[0], "error": tr("error.notFound")}
+        elif before is None and agent is None and not private:
+            return {"ok": False, "error": tr("error.noFilter")}
+        else:
+            gone = [e for e in entries if (before is None or time_key(e.get("start", "")) < before.timestamp())
+                    and (agent is None or agent_name(e) == agent) and (not private or is_private(e))]
+        out = {"ok": True, "dry_run": dry, "count": len(gone),
+               "entries": [{"id": e["id"], "title": shown_title(e), "files": file_count(e)} for e in gone[:200]],
+               "remains": leftovers(gone)}
+        if ids:
+            out["id"] = ids[0]
+            out["title"] = shown_title(gone[0])
+        names = {e["id"] for e in gone}
+        out["links"] = sum(1 for x in entries if x["id"] not in names and
+                           (x.get("undoes") in names or x.get("undone_by") in names))
+        if not dry and gone:
+            forget_entries(entries, gone, now())
+            save_entries(entries)
+        return out
+
+
 def agent_out(e):
     """Who made an entry, for the panel: name, display label, model (short
     and full), other models, subagents."""
@@ -2876,6 +3033,7 @@ def seed(path):
     spec = load_json(path, [])
     with Lock():
         entries = load_entries()
+        gone = {x["id"] for x in load_tombstones()}
         for s in spec:
             e = {"id": s["id"], "schema": SCHEMA, "kind": s.get("kind", "agent"), "start": s["start"], "end": s.get("end", s["start"]),
                  "title": s["title"], "summary": s.get("summary", ""), "auto": False, "commits": [],
@@ -2908,9 +3066,17 @@ def seed(path):
             if s.get("drop_commands"):
                 e["commands"] = []
             e["ops"] = [o for o in e["ops"] if not covered(rel_home(o["path"]), NOTE_ONLY) or o["kind"] == "note"]
+            if e["id"] in gone:
+                # A forgotten entry never comes back: what is seeded under its
+                # id goes to a fresh entry (the same one each time), without
+                # the request.
+                n = 2
+                while f"{s['id']}-{n}" in gone:
+                    n += 1
+                e["id"], e["prompts"], e["after_forget"] = f"{s['id']}-{n}", [], True
             migrate_entry(e)
             classify(e)
-            old = find_entry(entries, s["id"])
+            old = find_entry(entries, e["id"])
             if old:
                 entries.remove(old)
             entries.append(e)
@@ -3110,7 +3276,8 @@ def uninstall(args):
 
 
 COMMANDS = ("setup", "status", "uninstall", "init", "snapshot", "auto", "hook", "record", "backfill", "summarize",
-            "seed", "json", "checkpoint", "undo", "list", "reveal", "mark", "context", "scan", "clear-ops")
+            "seed", "json", "checkpoint", "undo", "list", "reveal", "mark", "context", "scan", "clear-ops",
+            "forget", "purge")
 
 
 def main():
@@ -3279,6 +3446,41 @@ def main():
             sys.exit(1)
         json.dump(clear_ops("--dry-run" in a), sys.stdout, ensure_ascii=False, indent=1)
         print()
+    elif cmd in ("forget", "purge"):
+        if not os.path.isdir(GITDIR):
+            json.dump({"ok": False, "error": tr("error.notFound")}, sys.stdout, ensure_ascii=False)
+            print()
+            sys.exit(1)
+        me = sys.modules[__name__]
+        if cmd == "purge":
+            res = purge_tool().main(me, a[1:])
+        else:
+            rest, before = a[1:], None
+            if "--before" in rest:
+                i = rest.index("--before")
+                try:
+                    before = parse_since(rest[i + 1] if i + 1 < len(rest) else "")
+                except ValueError:
+                    print("--before takes a date or 30m, 24h, 7d, 2w", file=sys.stderr)
+                    sys.exit(2)
+                del rest[i:i + 2]
+            ids = [x for x in rest if not x.startswith("--")]
+            dry = "--dry-run" in rest
+            if "--purge" in rest and len(ids) == 1:
+                if dry:
+                    res = forget(ids, dry=True)
+                    if res.get("ok"):
+                        res["purge"] = purge_tool().purge(me, "entry", ids[0], dry=True)
+                else:
+                    res = purge_tool().purge(me, "entry", ids[0], dry=False, forget=True)
+            elif "--purge" in rest:
+                print("--purge takes exactly one entry", file=sys.stderr)
+                sys.exit(2)
+            else:
+                res = forget(ids or None, before, agent if agent_given else None, "--private" in rest, dry)
+        json.dump(res, sys.stdout, ensure_ascii=False, indent=1)
+        print()
+        sys.exit(0 if res.get("ok") else 1)
     else:
         print(__doc__)
         sys.exit(2)

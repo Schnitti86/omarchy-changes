@@ -7,7 +7,7 @@
   "level.1": "Kurz",
   "level.2": "Mittel",
   "level.3": "Voll",
-  "hint": "j k wählen · Enter auf/zu · u rückgängig · p privat · 1 2 3 Stufe · f Filter · v Ansicht",
+  "hint": "j k wählen · Enter auf/zu · u rückgängig · d löschen · p privat · 1 2 3 Stufe · f Filter · v Ansicht",
   "loading": "Lade Änderungen …",
   "failed": "Das Änderungsprotokoll konnte nicht gelesen werden. Im Terminal prüfen: %1 json",
   "empty": "Noch keine Änderungen erfasst.",
@@ -174,5 +174,48 @@
   "backend.noteOnly": "Nur vermerkt: Der Inhalt wird nicht gespeichert",
   "backend.skip.noteOnly": "nur vermerkt, kein Inhalt gespeichert",
   "backend.hidden.private": "Inhalt verborgen (private Pfad-Regel)",
-  "backend.clearOps.note": "Ältere Stände dieser Dateien stehen weiter im Verlauf des Protokolls (%1 gespeicherte Stände). Dort löschen geht noch nicht."
+  "backend.clearOps.note": "Ältere Stände dieser Dateien stehen weiter im Git-Verlauf des Protokolls (%1 gespeicherte Stände). omarchy-changes purge --path PFAD entfernt sie.",
+  "delete.button": "Löschen",
+  "delete.ask": "Diesen Eintrag löschen?",
+  "delete.checking": "Prüfe, was Tilgen entfernen würde …",
+  "delete.forget": "Vergessen",
+  "delete.purge": "Auch Inhalt tilgen",
+  "delete.forgetText": "Der Eintrag verschwindet endgültig aus dem Protokoll: Anfrage, Befehle, Zusammenfassung und die Ansicht seiner Änderungen. Die gespeicherten Dateistände bleiben unsichtbar im Verlauf. Die Änderung selbst bleibt wirksam.",
+  "delete.purgeText": {
+    "one": "Tilgen entfernt zusätzlich die %1 Zeile, die dieser Eintrag hinzugefügt hat, aus jedem gespeicherten Stand jeder Datei (%2 Stände in %3 Commits).",
+    "other": "Tilgen entfernt zusätzlich die %1 Zeilen, die dieser Eintrag hinzugefügt hat, aus jedem gespeicherten Stand jeder Datei (%2 Stände in %3 Commits)."
+  },
+  "delete.changes": {
+    "one": "%1 anderer Eintrag liest sich danach anders und lässt sich dort nicht mehr rückgängig machen:",
+    "other": "%1 andere Einträge lesen sich danach anders und lassen sich dort nicht mehr rückgängig machen:"
+  },
+  "delete.cannotPurge": "Tilgen geht nicht: %1",
+  "delete.remains": "Danach gibt es noch:",
+  "delete.transcript": "das Protokoll des Agenten selbst: %1",
+  "delete.agentLogs": "was die Protokolle der Agenten aufbewahren: %1",
+  "delete.summaries": {
+    "one": "%1 schon geschriebene Zusammenfassung (verschickt, nicht zurückholbar)",
+    "other": "%1 schon geschriebene Zusammenfassungen (verschickt, nicht zurückholbar)"
+  },
+  "delete.backups": "Kopien des Protokollordners: %1",
+  "delete.keys": "t vergessen oder tilgen · y bestätigen · esc abbrechen",
+  "delete.confirmForget": "Ja, vergessen",
+  "delete.confirmPurge": "Ja, vergessen und tilgen",
+  "delete.cancel": "Abbrechen",
+  "delete.done": "Eintrag vergessen.",
+  "delete.donePurged": "Eintrag vergessen und seine Zeilen getilgt.",
+  "delete.failed": "Löschen fehlgeschlagen.",
+  "backend.skip.purged": "seine gespeicherten Stände wurden getilgt, sie sind nicht mehr die genauen Stände davor und danach",
+  "backend.forgotten.title": "eine vergessene Änderung",
+  "backend.error.purgePending": "Ein Tilgen wurde unterbrochen. Bitte ausführen: omarchy-changes purge --repair",
+  "backend.error.noFilter": "Einen Eintrag nennen oder mindestens eins von --before, --agent, --private",
+  "backend.purge.failed": "Tilgen abgebrochen, nichts wurde geändert: %1",
+  "backend.purge.nothing": "Kein gespeicherter Stand enthält das, es gibt nichts zu tilgen.",
+  "backend.purge.noLines": "Dieser Eintrag hat keine Zeilen hinzugefügt, die sich tilgen ließen.",
+  "backend.purge.short": "Der Text ist zu kurz, um ihn sicher zu tilgen (mindestens %1 Zeichen).",
+  "backend.purge.notNoteOnly": "Nach Pfad lassen sich nur Dateien unter private.note_only tilgen.",
+  "backend.purge.stillRecorded": "Diese Datei steht noch im zuletzt aufgezeichneten Stand.",
+  "backend.purge.inHead": "Es steht noch im zuletzt aufgezeichneten Stand. Erst aufzeichnen (omarchy-changes checkpoint), dann tilgen.",
+  "backend.purge.onDisk": "Es steht heute noch in einer Datei. Erst die Datei ändern oder die Änderung rückgängig machen, dann tilgen.",
+  "backend.purge.refs": "Das Repository des Protokolls hat einen Verweis, den dieses Werkzeug nicht umschreibt: %1"
 }

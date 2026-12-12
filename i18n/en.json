@@ -7,7 +7,7 @@
   "level.1": "Brief",
   "level.2": "Medium",
   "level.3": "Full",
-  "hint": "j k select · Enter open/close · u undo · p private · 1 2 3 detail · f filter · v view",
+  "hint": "j k select · Enter open/close · u undo · d delete · p private · 1 2 3 detail · f filter · v view",
   "loading": "Loading changes …",
   "failed": "Could not read the change log. Try in a terminal: %1 json",
   "empty": "No changes recorded yet.",
@@ -174,5 +174,48 @@
   "backend.noteOnly": "Only noted: the content is not stored",
   "backend.skip.noteOnly": "only noted, no content stored",
   "backend.hidden.private": "Content hidden (private path rule)",
-  "backend.clearOps.note": "Older states of these files are still in the log's git history (%1 saved states); removing them from there is not possible yet."
+  "backend.clearOps.note": "Older states of these files are still in the log's git history (%1 saved states). omarchy-changes purge --path PATH removes them.",
+  "delete.button": "Delete",
+  "delete.ask": "Delete this entry?",
+  "delete.checking": "Checking what a purge would take out …",
+  "delete.forget": "Forget",
+  "delete.purge": "Also purge content",
+  "delete.forgetText": "The entry leaves the log for good: its request, commands, summary and the view of its changes. The stored file states stay in the log's history, unseen. The change itself stays in effect.",
+  "delete.purgeText": {
+    "one": "Purge also removes the %1 line this entry added from every stored state of every file (%2 states in %3 commits).",
+    "other": "Purge also removes the %1 lines this entry added from every stored state of every file (%2 states in %3 commits)."
+  },
+  "delete.changes": {
+    "one": "%1 other entry reads differently afterwards and can no longer be undone there:",
+    "other": "%1 other entries read differently afterwards and can no longer be undone there:"
+  },
+  "delete.cannotPurge": "Purging is not possible: %1",
+  "delete.remains": "Still exists afterwards:",
+  "delete.transcript": "the agent's own log: %1",
+  "delete.agentLogs": "anything the agents' own logs keep: %1",
+  "delete.summaries": {
+    "one": "%1 summary already written by the summarizer (sent away, cannot be recalled)",
+    "other": "%1 summaries already written by the summarizer (sent away, cannot be recalled)"
+  },
+  "delete.backups": "copies of the log folder: %1",
+  "delete.keys": "t forget or purge · y confirm · esc cancel",
+  "delete.confirmForget": "Yes, forget",
+  "delete.confirmPurge": "Yes, forget and purge",
+  "delete.cancel": "Cancel",
+  "delete.done": "Entry forgotten.",
+  "delete.donePurged": "Entry forgotten and its lines purged.",
+  "delete.failed": "Delete failed.",
+  "backend.skip.purged": "its stored states were purged; they are no longer the exact states before and after",
+  "backend.forgotten.title": "a forgotten change",
+  "backend.error.purgePending": "A purge was interrupted. Run: omarchy-changes purge --repair",
+  "backend.error.noFilter": "Name an entry, or at least one of --before, --agent, --private",
+  "backend.purge.failed": "Purge stopped, nothing was changed: %1",
+  "backend.purge.nothing": "No stored state holds this; nothing to purge.",
+  "backend.purge.noLines": "This entry added no lines that could be purged.",
+  "backend.purge.short": "The text is too short to purge safely (at least %1 characters).",
+  "backend.purge.notNoteOnly": "Only files listed under private.note_only can be purged by path.",
+  "backend.purge.stillRecorded": "This file is still in the latest recorded state.",
+  "backend.purge.inHead": "It is still in the latest recorded state. Record it first (omarchy-changes checkpoint), then purge.",
+  "backend.purge.onDisk": "It is still in a file today. Change the file or undo the change first, then purge.",
+  "backend.purge.refs": "The log's repository has a reference this tool does not rewrite: %1"
 }

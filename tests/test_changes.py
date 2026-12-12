@@ -10,6 +10,7 @@ nothing on the machine running the tests is read or changed.
 
 import importlib.machinery
 import importlib.util
+import hashlib
 import json
 import os
 import re
@@ -1443,6 +1444,444 @@ class Privacy(Sandbox):
         self.cli_json("setup", "--no-timer", "--claude-deny")
         self.cli_json("uninstall")
         self.assertEqual(json.loads(self.read(".claude/settings.json"))["permissions"]["deny"], ["Read(./.env)"])
+
+
+
+PURGE = os.path.join(ROOT, "bin", "omarchy-changes-purge")
+DATA_REL = ".local/share/omarchy-changes"
+
+
+class LogTools(Sandbox):
+    """Shared by the tests of forget and purge."""
+
+    def stored(self):
+        with open(self.path(DATA_REL + "/entries.json")) as f:
+            return json.load(f)
+
+    def stored_entry(self, eid):
+        found = [e for e in self.stored() if e["id"] == eid]
+        return found[0] if found else None
+
+    def git(self, *args, input=None):
+        return subprocess.run(["git", "--git-dir", self.path(DATA_REL + "/repo"), *args],
+                              capture_output=True, text=True, cwd=self.home, input=input,
+                              env={"HOME": self.home, "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull}).stdout
+
+    def checkpoint(self, title):
+        r = self.run_cli("checkpoint", title)
+        self.assertTrue(r.stdout.startswith("manual-"), r.stdout + r.stderr)
+        return r.stdout.strip()
+
+    def all_objects(self):
+        """The content of every object in the repository, loose or packed."""
+        shas = [l.split()[0] for l in self.git("cat-file", "--batch-all-objects", "--batch-check").splitlines()]
+        r = subprocess.run(["git", "--git-dir", self.path(DATA_REL + "/repo"), "cat-file", "--batch"],
+                           input=("\n".join(shas) + "\n").encode(), capture_output=True,
+                           env={"HOME": self.home, "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull})
+        return r.stdout
+
+    def home_state(self):
+        """Checksum, mtime and mode of every file in the throwaway home, but
+        for the log's own folder (which a purge does change)."""
+        out = {}
+        for dp, dns, fns in os.walk(self.home):
+            rel = os.path.relpath(dp, self.home)
+            if rel == DATA_REL or rel.startswith(DATA_REL + "/"):
+                dns[:] = []
+                continue
+            for n in fns:
+                full = os.path.join(dp, n)
+                st = os.lstat(full)
+                if stat.S_ISREG(st.st_mode):
+                    with open(full, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                else:
+                    digest = os.readlink(full) if stat.S_ISLNK(st.st_mode) else ""
+                out[os.path.relpath(full, self.home)] = (digest, st.st_mtime_ns, st.st_mode)
+        return out
+
+
+class Forget(LogTools):
+    """Phase 3.1: forgetting entries, tombstones, late arrivals."""
+
+    def test_forget_repairs_undo_links_and_leaves_no_content(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        eid = self.checkpoint("Bigger gaps here")
+        undo = self.cli_json("undo", eid)
+        self.assertTrue(undo["ok"])
+        before = self.read(DATA_REL + "/entries.json")
+        dry = self.cli_json("forget", eid, "--dry-run")
+        self.assertEqual((dry["ok"], dry["count"], dry["links"]), (True, 1, 1))
+        self.assertEqual(self.read(DATA_REL + "/entries.json"), before, "a dry run changes nothing")
+        self.assertFalse(os.path.exists(self.path(DATA_REL + "/tombstones.json")))
+
+        res = self.cli_json("forget", eid)
+        self.assertTrue(res["ok"])
+        self.assertIsNone(self.stored_entry(eid))
+        u = self.stored_entry(undo["entry"])
+        self.assertNotIn("undoes", u)
+        self.assertEqual(u["title"], "Undone: a forgotten change")
+        tombs = json.loads(self.read(DATA_REL + "/tombstones.json"))
+        self.assertEqual([t["id"] for t in tombs], [eid])
+        self.assertEqual(set(tombs[0]) - {"id", "agent", "session", "prompt_id", "turn", "start", "forgotten"}, set())
+        for name in os.listdir(self.path(DATA_REL)):
+            if os.path.isfile(self.path(DATA_REL + "/" + name)):
+                self.assertNotIn("Bigger gaps", self.read(DATA_REL + "/" + name), name)
+        self.assertFalse(self.cli_json("reveal", eid)["ok"])
+        self.assertNotIn(eid, [e["id"] for e in self.cli_json("json")["entries"]])
+        self.assertEqual(self.mode(DATA_REL + "/tombstones.json"), 0o600)
+        # The file states stay in git, unseen.
+        self.assertIn("gaps = 9", self.git("log", "-p", "--all"))
+
+        # Forgetting the undo entry clears the other side of a link too.
+        self.write(".config/hypr/hyprland.conf", "gaps = 12\nborder = 2\n")
+        e2 = self.checkpoint("Twelve")
+        u2 = self.cli_json("undo", e2)["entry"]
+        self.assertTrue(self.cli_json("forget", u2)["ok"])
+        x = self.stored_entry(e2)
+        self.assertNotIn("undone_by", x)
+        self.assertTrue(x["undone"], "it was undone: that stays")
+
+    def test_forget_many_at_once(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\n")
+        a = self.checkpoint("One")
+        self.write(".config/hypr/hyprland.conf", "gaps = 10\n")
+        b = self.checkpoint("Two")
+        self.cli_json("mark", b, "private")
+        r = self.run_cli("forget")
+        self.assertEqual(r.returncode, 1, "no id and no filter forgets nothing")
+        self.assertEqual(self.cli_json("forget", "--private", "--dry-run")["count"], 1)
+        self.assertEqual(self.cli_json("forget", "--agent", "grok", "--dry-run")["count"], 0)
+        self.assertEqual(self.cli_json("forget", "--agent", "human", "--before", "2000-01-01", "--dry-run")["count"], 0)
+        self.assertEqual(self.cli_json("forget", "--agent", "human", "--dry-run")["count"], 2)
+        self.assertEqual(self.cli_json("forget", "--private")["count"], 1)
+        self.assertEqual([e["id"] for e in self.stored()], [a])
+        self.assertEqual(self.cli_json("forget", "--before", "1h", "--dry-run")["count"], 0)
+
+    def transcript_rows(self, rows, mode="w"):
+        rel = ".claude/projects/p/s9.jsonl"
+        os.makedirs(os.path.dirname(self.path(rel)), exist_ok=True)
+        with open(self.path(rel), mode) as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return self.path(rel)
+
+    def late_arrival(self, prompt_id):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/hypr/hyprland.conf")
+        rows = claude_rows("Secret plans for the gaps", prompt_id, 0, [(conf, "gaps = 5", "gaps = 9")])
+        if not prompt_id:
+            for r in rows:
+                r.pop("promptId", None)
+        tp = self.transcript_rows(rows)
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        r = self.run_cli("record", "s9", tp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = [e["id"] for e in self.stored() if e["kind"] == "agent"]
+        self.assertEqual(len(first), 1)
+        self.assertTrue(self.cli_json("forget", first[0])["ok"])
+        # The same request goes on after it was forgotten (no new request,
+        # as after a slash command): its changes come in late.
+        more = [{"type": "assistant", "timestamp": "2026-01-02T10:00:10Z", "isSidechain": False, "message": {
+                    "model": "claude-opus-9-1", "content": [{"type": "tool_use", "id": "t9", "name": "Edit",
+                    "input": {"file_path": conf, "old_string": "border = 2", "new_string": "border = 4"}}]}},
+                {"type": "user", "timestamp": "2026-01-02T10:00:11Z", "isSidechain": False, "message": {
+                    "role": "user", "content": [{"type": "tool_result", "tool_use_id": "t9", "content": "ok"}]}}]
+        if prompt_id:
+            more[1]["promptId"] = prompt_id
+        self.transcript_rows(more, "a")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 4\n")
+        r = self.run_cli("record", "s9", tp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        late = [e for e in self.stored() if e["kind"] == "agent"]
+        self.assertEqual(len(late), 1, "the late changes are kept")
+        self.assertNotEqual(late[0]["id"], first[0], "never under the forgotten id")
+        self.assertTrue(late[0]["after_forget"])
+        self.assertEqual(late[0]["prompts"], [])
+        self.assertEqual([f for fs in late[0]["files"].values() for f in fs], [".config/hypr/hyprland.conf"])
+        for name in ("entries.json", "turns.json"):
+            self.assertNotIn("Secret plans", self.read(DATA_REL + "/" + name), name)
+        # Later Stops of the same request land in the fresh entry.
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 5\n")
+        self.transcript_rows([dict(more[0], timestamp="2026-01-02T10:00:20Z")], "a")
+        self.run_cli("record", "s9", tp)
+        self.assertEqual([e["id"] for e in self.stored() if e["kind"] == "agent"], [late[0]["id"]])
+
+    def test_late_arrival_with_a_request_id_goes_to_a_fresh_entry(self):
+        self.late_arrival("p-1")
+
+    def test_late_arrival_without_a_request_id_goes_to_a_fresh_entry(self):
+        self.late_arrival(None)
+
+    def test_seed_never_brings_back_a_forgotten_id(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        spec = [{"id": "hist-1", "start": "2026-01-01T10:00:00+01:00", "title": "From history", "files": []}]
+        self.write("seed.json", json.dumps(spec))
+        self.run_cli("seed", self.path("seed.json"))
+        self.assertEqual([e["id"] for e in self.stored()], ["hist-1"])
+        self.assertTrue(self.cli_json("forget", "hist-1")["ok"])
+        for _ in range(2):
+            r = self.run_cli("seed", self.path("seed.json"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([e["id"] for e in self.stored()], ["hist-1-2"])
+
+
+IBAN_TEXT = make_iban()
+IBAN_LINE = "iban = " + IBAN_TEXT
+
+
+class Purge(LogTools):
+    """Phase 3.2: purge content from every stored state."""
+
+    FILE = ".config/hypr/bank.conf"
+
+    def history(self):
+        """A → X adds an IBAN → Y changes another line → Z removes the IBAN."""
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        ids = {}
+        for name, text in (("A", "name = home\nlimit = 1\n"), ("X", f"name = home\n{IBAN_LINE}\nlimit = 1\n"),
+                           ("Y", f"name = home\n{IBAN_LINE}\nlimit = 2\n"), ("Z", "name = home\nlimit = 2\n")):
+            self.write(self.FILE, text)
+            ids[name] = self.checkpoint("Step " + name)
+        return ids
+
+    def grep_all(self, text):
+        commits = self.git("rev-list", "--all").split()
+        return self.git("grep", "-l", "-F", "-e", text, *commits).split()
+
+    def test_purge_removes_the_iban_from_every_state(self):
+        ids = self.history()
+        tree = self.git("rev-parse", "HEAD^{tree}").strip()
+        self.assertTrue(self.grep_all(IBAN_TEXT))
+        y_old = self.stored_entry(ids["Y"])["commits"][0]
+        dry = self.cli_json("purge", ids["X"], "--dry-run")
+        self.assertTrue(dry["ok"], dry)
+        self.assertEqual((dry["lines"], dry["blobs"], dry["commits"]), (1, 2, 2))
+        self.assertEqual({e["id"] for e in dry["entries"]}, {ids["X"], ids["Y"], ids["Z"]})
+        self.assertTrue(self.grep_all(IBAN_TEXT), "a dry run changes nothing")
+        before = self.home_state()
+
+        res = self.cli_json("purge", ids["X"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["old_blobs_left"], res["head_tree_same"]), (0, True))
+        self.assertEqual(self.grep_all(IBAN_TEXT), [])
+        self.assertNotIn(IBAN_TEXT.encode(), self.all_objects(), "no object anywhere, loose or packed")
+        self.assertEqual(self.git("rev-parse", "HEAD^{tree}").strip(), tree)
+        self.assertEqual(self.home_state(), before, "no file in the home changed")
+        # Y keeps its own change, without the IBAN.
+        y_new = self.stored_entry(ids["Y"])["commits"][0]
+        self.assertNotEqual(y_new, y_old)
+        self.assertEqual(self.git("show", f"{y_new}:{self.FILE}"), "name = home\nlimit = 2\n")
+        self.assertEqual(self.git("cat-file", "-t", y_old).strip(), "", "the old commit is gone")
+        y = [e for e in self.cli_json("json")["entries"] if e["id"] == ids["Y"]][0]
+        self.assertEqual([(l["t"], l["s"]) for i in y["items"] for l in i["lines"] if l["t"] in "+-"],
+                         [("-", "limit = 1"), ("+", "limit = 2")])
+        # Undo of an entry whose states were purged is blocked.
+        for k in ("X", "Y", "Z"):
+            plan = self.cli_json("undo", ids[k], "--dry-run")
+            self.assertEqual(plan["restore"], [], k)
+            self.assertIn("purged", plan["skipped"][0]["reason"], k)
+        self.assertNotIn("purged", json.dumps(self.cli_json("undo", ids["A"], "--dry-run")), "A was not purged")
+        repo = self.path(DATA_REL + "/repo")
+        for n in ("ORIG_HEAD", "COMMIT_EDITMSG", "MERGE_RR", "rr-cache"):
+            self.assertFalse(os.path.exists(os.path.join(repo, n)), n)
+        self.assertEqual(self.git("reflog", "--all").strip(), "")
+        self.assertFalse(os.path.exists(self.path(DATA_REL + "/purge-journal.json")))
+        self.assertTrue(self.stored_entry(ids["X"]), "purge alone does not forget")
+        # Recording goes on as before.
+        self.write(".config/hypr/hyprland.conf", "gaps = 3\n")
+        self.checkpoint("After")
+        self.assertIn("After", self.run_cli("list").stdout)
+
+    def test_purge_a_text_and_forget(self):
+        ids = self.history()
+        res = self.cli_json("purge", "--text", IBAN_TEXT[4:16], "--dry-run")
+        self.assertEqual((res["ok"], res["blobs"]), (True, 2))
+        self.assertTrue(self.cli_json("purge", "--text", IBAN_TEXT[4:16])["ok"])
+        self.assertEqual(self.grep_all(IBAN_TEXT[4:16]), [])
+        self.assertIn(b"iban = " + IBAN_TEXT[:4].encode(), self.all_objects(), "only the text goes, not the line")
+        self.assertFalse(self.cli_json("purge", "--text", IBAN_TEXT[4:16])["ok"], "nothing left to purge")
+        self.assertFalse(self.cli_json("purge", "--text", "ab")["ok"], "too short")
+        # forget --purge: both at once.
+        res = self.cli_json("forget", ids["X"], "--purge", "--dry-run")
+        self.assertTrue(res["ok"] and res["purge"]["ok"], res)
+        res = self.cli_json("forget", ids["X"], "--purge")
+        self.assertTrue(res["ok"] and res["forgotten"], res)
+        self.assertIsNone(self.stored_entry(ids["X"]))
+        self.assertNotIn(b"iban = ", self.all_objects())
+
+    def test_purge_is_refused_while_the_text_is_still_there(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        self.write(self.FILE, f"{IBAN_LINE}\n")
+        x = self.checkpoint("X")
+        res = self.cli_json("purge", x)
+        self.assertFalse(res["ok"])
+        self.assertIn("latest recorded state", res["error"])
+        self.assertEqual(res["files"], ["~/" + self.FILE])
+        self.write(self.FILE, "\n")
+        self.checkpoint("Z")
+        # In a file again, not yet recorded: still refused.
+        self.write(".config/hypr/copy.conf", f"# {IBAN_LINE}\n{IBAN_LINE}\n")
+        res = self.cli_json("purge", x)
+        self.assertFalse(res["ok"])
+        self.assertIn("still in a file", res["error"])
+        self.assertEqual(res["files"], ["~/.config/hypr/copy.conf"])
+        self.assertIn(IBAN_TEXT, self.git("log", "-p", "--all"), "nothing was purged")
+        os.remove(self.path(".config/hypr/copy.conf"))
+        self.assertTrue(self.cli_json("purge", x)["ok"])
+        self.assertEqual(self.grep_all(IBAN_TEXT), [])
+
+    def test_backups_of_the_data_folder_are_named(self):
+        ids = self.history()
+        shutil.copytree(self.path(DATA_REL + "/repo"), self.path(DATA_REL + "/backup-test/repo"))
+        res = self.cli_json("purge", ids["X"])
+        self.assertTrue(res["ok"])
+        self.assertEqual([(b["folder"], b["old_states"]) for b in res["remains"]["backups"]],
+                         [("~/" + DATA_REL + "/backup-test", 2)])
+
+
+def _abort_test(step, outcome):
+    def test(self):
+        ids = self.history()
+        head = self.git("rev-parse", "HEAD").strip()
+        log = self.read(DATA_REL + "/entries.json")
+        r = self.run_cli("purge", ids["X"], env={"OMARCHY_CHANGES_PURGE_ABORT": step})
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        journal = os.path.exists(self.path(DATA_REL + "/purge-journal.json"))
+        self.assertEqual(journal, step != "objects")
+        if journal:
+            # Nothing records into a half-rewritten history.
+            self.write(".config/hypr/hyprland.conf", "gaps = 1\n")
+            self.assertEqual(self.run_cli("checkpoint", "Meanwhile").stdout.strip(), "unchanged")
+            self.assertFalse(self.cli_json("undo", ids["A"])["ok"])
+            self.assertFalse(self.cli_json("purge", ids["X"], "--dry-run")["ok"])
+        res = self.cli_json("purge", "--repair")
+        self.assertEqual(res["repaired"], outcome)
+        self.assertFalse(os.path.exists(self.path(DATA_REL + "/purge-journal.json")))
+        if outcome in ("nothing", "rolled_back"):
+            self.assertEqual(self.git("rev-parse", "HEAD").strip(), head)
+            self.assertEqual(self.read(DATA_REL + "/entries.json"), log)
+            self.assertTrue(self.grep_all(IBAN_TEXT))
+            self.assertTrue(self.cli_json("purge", ids["X"])["ok"])
+        self.assertEqual(self.grep_all(IBAN_TEXT), [])
+        self.assertNotIn(IBAN_TEXT.encode(), self.all_objects())
+        self.assertEqual(self.git("fsck", "--no-progress").strip(), "")
+        for e in self.stored():
+            for c in e["commits"]:
+                self.assertEqual(self.git("cat-file", "-t", c).strip(), "commit", e["id"])
+    return test
+
+
+for _step, _outcome in (("objects", "nothing"), ("journal", "rolled_back"), ("refs", "rolled_back"),
+                        ("entries", "rolled_back"), ("checks", "completed"), ("cleanup", "completed")):
+    setattr(Purge, f"test_abort_after_{_step}_is_repaired", _abort_test(_step, _outcome))
+
+
+class PurgePath(LogTools):
+    """Phase 3.2b: purge a note-only file that is no longer recorded."""
+
+    CREDS = ".config/tool/creds.conf"
+
+    def prepare(self):
+        cfg = {"track": [".config/tool"]}
+        self.write(".config/omarchy-changes/config.json", json.dumps(cfg))
+        self.write(self.CREDS, "pass = first\n")
+        self.write(".config/tool/other.conf", "a = 1\n")
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        ids = []
+        for n in ("second", "third"):
+            self.write(self.CREDS, f"pass = {n}\n")
+            self.write(".config/tool/other.conf", f"a = {n}\n")
+            ids.append(self.checkpoint("Change " + n))
+        cfg["private"] = {"note_only": [self.CREDS]}
+        self.write(".config/omarchy-changes/config.json", json.dumps(cfg))
+        return ids
+
+    def test_purge_by_path(self):
+        ids = self.prepare()
+        self.checkpoint("Note only now")
+        old = sorted({l.split()[2] for c in self.git("rev-list", "--all").split()
+                      for l in self.git("ls-tree", c, "--", self.CREDS).splitlines()})
+        self.assertEqual(len(old), 3)
+        tree = self.git("rev-parse", "HEAD^{tree}").strip()
+        self.assertFalse(self.cli_json("purge", "--path", ".config/tool/other.conf", "--dry-run")["ok"], "not note-only")
+        dry = self.cli_json("purge", "--path", "~/" + self.CREDS, "--dry-run")
+        self.assertTrue(dry["ok"], dry)
+        self.assertEqual(dry["blobs"], 3)
+        self.assertEqual({e["id"] for e in dry["entries"]}, set(ids))
+        shutil.copytree(self.path(DATA_REL + "/repo"), self.path(DATA_REL + "/backup-x/repo"))
+        before = self.home_state()
+
+        # In process, to see every file the purge opens or looks at.
+        m = load_backend(self.home)
+        touched = []
+        real = {"open": open, "os.open": os.open, "os.stat": os.stat, "os.lstat": os.lstat, "os.listdir": os.listdir,
+                "os.scandir": os.scandir}
+
+        def spy(name):
+            def f(path, *a, **kw):
+                if isinstance(path, (str, bytes, os.PathLike)) and ".config/tool" in os.fsdecode(path) \
+                        and DATA_REL not in os.fsdecode(path):
+                    touched.append(os.fsdecode(path))
+                return real[name](path, *a, **kw)
+            return f
+        env = {"HOME": self.home, "PATH": self.stubs + os.pathsep + os.environ["PATH"]}
+        with mock.patch.dict(os.environ, env), mock.patch("builtins.open", spy("open")), \
+                mock.patch("os.open", spy("os.open")), mock.patch("os.stat", spy("os.stat")), \
+                mock.patch("os.lstat", spy("os.lstat")), mock.patch("os.listdir", spy("os.listdir")), \
+                mock.patch("os.scandir", spy("os.scandir")):
+            res = m.purge_tool().main(m, ["--path", self.CREDS])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(touched, [], "the file on disk is never read or looked at")
+        self.assertEqual(self.git("log", "--all", "--format=%H", "--", self.CREDS).strip(), "")
+        self.assertEqual(self.git("rev-parse", "HEAD^{tree}").strip(), tree)
+        self.assertEqual(self.git("cat-file", "--batch-check", input="\n".join(old) + "\n").count("missing"), 3)
+        self.assertNotIn(b"pass = second", self.all_objects())
+        self.assertIn(b"a = second", self.all_objects(), "the other file keeps its states")
+        self.assertEqual(self.home_state(), before)
+        self.assertEqual(res["remains"]["backups"][0]["old_states"], 3)
+        for e in self.stored():
+            files = [f for fs in (e.get("files") or {}).values() for f in fs]
+            self.assertNotIn(self.CREDS, files)
+            if e["id"] in ids:
+                self.assertEqual(files, [".config/tool/other.conf"])
+                self.assertEqual(e["purged"], [self.CREDS])
+        self.assertTrue(self.cli_json("undo", ids[1], "--dry-run")["ok"])
+        self.assertFalse(self.cli_json("purge", "--path", self.CREDS)["ok"], "nothing left")
+
+    def test_purge_by_path_needs_the_file_out_of_the_recording(self):
+        self.prepare()
+        # The switch to note-only has not been recorded yet.
+        m = load_backend(self.home)
+        with mock.patch.dict(os.environ, {"HOME": self.home}):
+            res = m.purge_tool().main(m, ["--path", self.CREDS, "--dry-run"])
+        self.assertFalse(res["ok"])
+        self.assertIn("still in the latest recorded state", res["error"])
+
+
+class Safety(unittest.TestCase):
+    def test_no_command_that_could_touch_the_home(self):
+        """The log's repository works on $HOME: nothing in the plugin may
+        run a git command that writes files in a work tree."""
+        for path in (BACKEND, PURGE):
+            with open(path) as f:
+                src = f.read()
+            for word in ("checkout", "reset", "stash", "clean", "filter-branch", "filter-repo", "--hard"):
+                self.assertNotRegex(src, r"""["']""" + re.escape(word) + r"""["']""", f"{word} in {path}")
+            self.assertNotRegex(src, r"""["']read-tree["'][^\n]*["']-u["']""", path)
+            self.assertNotRegex(src, r"""["']-u["'][^\n]*["']read-tree["']""", path)
+
+    def test_the_hook_never_loads_the_purge_code(self):
+        with open(BACKEND) as f:
+            src = f.read()
+        self.assertEqual(src.count("omarchy-changes-purge\")"), 1, "named once, as PURGE_TOOL")
+        self.assertEqual(len(re.findall(r"purge_tool\(\)\.", src)), 4, "loaded only where purging is asked for")
+        hook = src[src.index('    elif cmd == "hook":'):src.index('    elif cmd == "record":')]
+        self.assertNotIn("purge_tool", hook)
+        rec = src[src.index("def commit_and_attribute("):src.index("def record(")]
+        self.assertNotIn("purge_tool", rec)
 
 
 if __name__ == "__main__":

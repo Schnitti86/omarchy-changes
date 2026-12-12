@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""omarchy-changes purge: take content out of every stored state of the log.
+
+  omarchy-changes purge ID [--dry-run] [--forget]
+      the lines entry ID added (not those that were there before it), out
+      of every stored state of every file, in every commit; --forget then
+      forgets the entry as well
+  omarchy-changes purge --text TEXT [--dry-run]
+      a text you give, out of every stored state of every file
+  omarchy-changes purge --path PATH [--dry-run]
+      every old state of a note-only file that is no longer recorded
+  omarchy-changes purge --repair
+      finish or roll back a purge that was interrupted
+
+omarchy-changes loads this file for these commands only (and for `forget
+--purge`); the hook never does. It can also be run directly, with the
+backend found next to it.
+
+A purge is refused while the content is still in a file on disk or in the
+latest recorded state: change or undo the file first. The file on disk of a
+note-only path is never read; its old states are found in git alone.
+
+The history is rebuilt with git plumbing only: a temporary index filled by
+`read-tree` (never with -u), `update-index`, `write-tree`, and `commit-tree`
+with the original author, committer, dates and message, then `update-ref`
+guarded by the old value. Git gets an empty throwaway folder as its work
+tree, so no file in $HOME can be written. The steps are journalled
+(purge-journal.json in the data folder): a purge that stops half way is
+rolled back, or completed once its checks have passed, by the next purge or
+forget, by the timer, or by `purge --repair`.
+
+What a purge cannot reach, and reports instead: the agents' own logs, summaries
+already sent to the summarizer, and copies of the data folder.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+# For the tests: stop dead right after this step, as a crash would.
+ABORT_ENV = "OMARCHY_CHANGES_PURGE_ABORT"
+STEPS = ("objects", "journal", "refs", "entries", "checks", "cleanup")
+MIN_TEXT = 3
+MAX_DISK_BYTES = 16 * 1024 * 1024
+
+
+def step_done(name):
+    if os.environ.get(ABORT_ENV) == name:
+        os._exit(75)
+
+
+class Git:
+    """git on the log's repository with a work tree of its own: an empty
+    folder that is thrown away. Whatever a call might want to write lands
+    there, never in $HOME. Returns bytes."""
+
+    def __init__(self, b):
+        self.b = b
+        # Outside the data folder, so that a dry run writes nothing there.
+        self.scratch = tempfile.mkdtemp(prefix="omarchy-changes-purge-")
+        self.empty = os.path.join(self.scratch, "tree")
+        os.mkdir(self.empty, 0o700)
+        self.index = os.path.join(self.scratch, "index")
+
+    def close(self):
+        shutil.rmtree(self.scratch, ignore_errors=True)
+
+    def run(self, *args, input=None, env=None, check=True, gitdir=None):
+        r = subprocess.run(["git", "--git-dir", gitdir or self.b.GITDIR, "--work-tree", self.empty,
+                            "-c", "rerere.enabled=false", "-c", "gc.autoDetach=false", "-c", "core.hooksPath=/dev/null",
+                            *args], input=input, capture_output=True, cwd=self.empty,
+                           env={**self.b.git_env(), **(env or {})})
+        if check and r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(str(a) for a in args[:3])}: {r.stderr.decode(errors='replace').strip()}")
+        return r.stdout if check else r
+
+    def text(self, *args, **kw):
+        return self.run(*args, **kw).decode("utf-8", "surrogateescape")
+
+
+# ---------------------------------------------------------------- reading the history
+
+def history(g):
+    """[(commit, [parents])], parents first, for everything reachable from a ref."""
+    out = []
+    for l in g.text("rev-list", "--topo-order", "--reverse", "--parents", "--all").splitlines():
+        parts = l.split()
+        if parts:
+            out.append((parts[0], parts[1:]))
+    return out
+
+
+def tree(g, c):
+    """{path: (mode, object)} of a commit, every level."""
+    out = {}
+    for rec in g.text("ls-tree", "-r", "-z", "--full-tree", c).split("\0"):
+        meta, _, path = rec.partition("\t")
+        if path:
+            mode, _, sha = meta.split()
+            out[path] = (mode, sha)
+    return out
+
+
+def reachable_blobs(g):
+    """Every blob reachable from a ref: `rev-list --objects --all`, typed by cat-file."""
+    objs = [l.split(" ", 1)[0] for l in g.text("rev-list", "--objects", "--all").splitlines() if l]
+    if not objs:
+        return []
+    out = g.text("cat-file", "--batch-check=%(objecttype) %(objectname)", input=("\n".join(objs) + "\n").encode())
+    return [l.split()[1] for l in out.splitlines() if l.startswith("blob ")]
+
+
+def contents(g, names):
+    """{name: bytes} for blobs (or commits) named by id or "<commit>:<path>",
+    read in one go; missing ones are left out."""
+    names = [n for n in dict.fromkeys(names) if "\n" not in n]
+    if not names:
+        return {}
+    raw = g.run("cat-file", "--batch", input=("\n".join(names) + "\n").encode("utf-8", "surrogateescape"))
+    out, i = {}, 0
+    for name in names:          # one answer per name, in order
+        nl = raw.index(b"\n", i)
+        head = raw[i:nl].split()
+        i = nl + 1
+        if len(head) < 3 or head[-1] == b"missing":
+            continue
+        size = int(head[2])
+        out[name] = raw[i:i + size]
+        i += size + 1
+    return out
+
+
+# ---------------------------------------------------------------- what is purged
+
+class Target:
+    """What goes: whole lines (mode "entry") or a text (mode "text")."""
+
+    def __init__(self, mode, items):
+        self.mode = mode
+        self.items = [x for x in dict.fromkeys(items) if x]
+        self.lines = set(self.items) if mode == "entry" else set()
+
+    def hit(self, data):
+        if not self.items or not data:
+            return False
+        if self.mode == "entry":
+            return any(l in self.lines for l in data.split(b"\n"))
+        return any(t in data for t in self.items)
+
+    def scrub(self, data):
+        if self.mode == "entry":
+            parts = data.split(b"\n")
+            tail = parts.pop()      # after the last newline: b"" if the data ends with one
+            out = b"".join(p + b"\n" for p in parts if p not in self.lines)
+            return out + (b"" if tail in self.lines else tail)
+        for t in self.items:
+            data = data.replace(t, b"")
+        return data
+
+    def scrub_str(self, s):
+        if not isinstance(s, str) or not s:
+            return s
+        raw = s.encode("utf-8", "surrogateescape")
+        return self.scrub(raw).decode("utf-8", "surrogateescape") if self.hit(raw) else s
+
+
+def meaningful(line):
+    """A line worth purging: not empty, not just a brace or a keyword of two letters."""
+    return len(line.strip()) >= MIN_TEXT and re.search(rb"[A-Za-z0-9]", line) is not None
+
+
+def added_lines(g, b, e, parent):
+    """The lines an entry added to its files: per commit, from the diff with
+    its parent; minus lines its files already had before it. Note-only files
+    and embedded repositories are left out."""
+    out = set()
+    for f, shas in b.entry_files(e).items():
+        if b.note_only_of(f):
+            continue
+        before = set()
+        base = parent(shas[0])
+        if base:
+            r = g.run("cat-file", "-p", f"{base}:{f}", check=False)
+            if r.returncode == 0:
+                before = set(r.stdout.split(b"\n"))
+        for c in shas:
+            raw = g.run("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
+                        parent(c) or b.EMPTY_TREE, c, "--", f, check=False).stdout
+            in_hunk = False
+            for l in raw.split(b"\n"):
+                if l.startswith(b"@@"):
+                    in_hunk = True
+                elif in_hunk and l.startswith(b"+"):
+                    out.add(l[1:])
+                elif l.startswith(b"diff --git"):
+                    in_hunk = False
+        out -= before
+    return sorted(l for l in out if meaningful(l))
+
+
+# ---------------------------------------------------------------- the plan
+
+class Plan:
+    def __init__(self, b, g, mode):
+        self.b, self.g, self.mode = b, g, mode
+        self.order = history(g)
+        self.parents = dict(self.order)
+        self.trees = {c: tree(g, c) for c, _ in self.order}
+        self.blob_map = {}          # old blob -> new blob (None: the path goes)
+        self.target = None
+        self.path = None
+        self.messages = {}          # commit -> new message, where the old one held the text
+
+    def parent(self, c):
+        ps = self.parents.get(c)
+        if ps is None:
+            r = self.g.run("rev-parse", "-q", "--verify", c + "^", check=False)
+            return r.stdout.decode().strip() or None
+        return ps[0] if ps else None
+
+    def hit_path(self, f):
+        return f == self.path or f.startswith(self.path + "/")
+
+    def hit_entry(self, f, ent):
+        if not ent or ent[0] == "160000":
+            return False
+        return self.hit_path(f) if self.mode == "path" else ent[1] in self.blob_map
+
+    def commits_with(self):
+        return [c for c, _ in self.order if any(self.hit_entry(f, ent) for f, ent in self.trees[c].items())]
+
+    def rewritten(self):
+        """Commits that get a new id: those holding the content and all after them."""
+        first = {c for c in self.commits_with()} | set(self.messages)
+        out, changed = [], set()
+        for c, ps in self.order:
+            if c in first or any(p in changed for p in ps):
+                changed.add(c)
+                out.append(c)
+        return out
+
+    def changed_pairs(self, entries, trees=None, cmap=None):
+        """{entry id: [paths]} whose diff (state before the entry, state after
+        it) reads differently. Without trees: before the purge, from the plan."""
+        out = {}
+        for e in entries:
+            for f, shas in self.b.entry_files(e).items():
+                ends = [self.parent(shas[0]), shas[-1]]
+                if trees is None:
+                    hit = any(self.hit_entry(f, self.trees.get(c, {}).get(f)) for c in ends if c)
+                else:
+                    hit = any(self.trees.get(c, {}).get(f) != trees.get(cmap.get(c, c), {}).get(f) for c in ends if c)
+                if hit:
+                    out.setdefault(e["id"], []).append(f)
+        return out
+
+
+def plan_text(p, items):
+    """Every reachable blob and commit message that holds the lines or text."""
+    p.target = Target(p.mode, items)
+    data = contents(p.g, reachable_blobs(p.g))
+    p.new_data = {sha: p.target.scrub(raw) for sha, raw in data.items() if p.target.hit(raw)}
+    p.blob_map = dict.fromkeys(p.new_data)      # new blobs come when the objects are written
+    for c, raw in contents(p.g, [c for c, _ in p.order]).items():
+        msg = raw.partition(b"\n\n")[2]
+        if p.target.hit(msg):
+            p.messages[c] = p.target.scrub(msg)
+
+
+def plan_path(p, path):
+    """Every blob ever stored at the path (or under it, for a folder)."""
+    p.path = path
+    for t in p.trees.values():
+        for f, (mode, sha) in t.items():
+            if mode != "160000" and p.hit_path(f):
+                p.blob_map[sha] = None
+
+
+# ---------------------------------------------------------------- checks before anything is done
+
+def would_record(b):
+    """Files the next recording would add: untracked files under the tracked
+    paths (git's own exclude rules apply). A tracked folder that holds a
+    note-only file is left out: git is not even to list that file."""
+    roots = [r for r in b.TRACKED if not any(b.covered(n, [r]) or b.covered(r, [n]) for n in b.NOTE_ONLY)
+             and os.path.lexists(os.path.join(b.HOME, r))]
+    if not roots:
+        return []
+    out = b.git("ls-files", "-z", "--others", "--exclude-standard", "--", *roots, check=False)
+    return [f for f in out.split("\0") if f and not f.endswith("/")]
+
+
+def on_disk(b, p):
+    """Files on disk that still hold the content: every path of today's
+    recorded state, every path the content was ever stored at, and what the
+    next recording would add. Note-only files are never read."""
+    head = p.trees.get(head_commit(p.g), {})
+    paths = set(head) | {f for t in p.trees.values() for f, ent in t.items() if p.hit_entry(f, ent)}
+    paths |= set(would_record(b))
+    found = []
+    for f in sorted(paths):
+        if b.note_only_of(f) or (head.get(f) or ("",))[0] == "160000":
+            continue
+        full = os.path.join(b.HOME, f)
+        try:
+            if os.path.isdir(full) and not os.path.islink(full):
+                continue
+            if not os.path.islink(full) and os.path.isfile(full) and os.path.getsize(full) > MAX_DISK_BYTES:
+                continue
+            data = b.current_bytes(full)
+        except OSError:
+            continue
+        if data is not None and p.target.hit(data):
+            found.append(f)
+    return found
+
+
+def head_commit(g):
+    r = g.run("rev-parse", "-q", "--verify", "HEAD", check=False)
+    return r.stdout.decode().strip()
+
+
+def head_ref(g):
+    r = g.run("symbolic-ref", "-q", "HEAD", check=False)
+    return r.stdout.decode().strip()
+
+
+def shown(b, f):
+    if f.startswith(b.STATE_REL + "/etc/"):
+        return "/etc/" + f.split("state/etc/", 1)[1]
+    return "~/" + (b.note_only_of(f) or f)
+
+
+# ---------------------------------------------------------------- rewriting
+
+def commit_parts(g, c):
+    """(headers as {name: value}, message bytes) of a commit."""
+    raw = g.run("cat-file", "commit", c)
+    head, _, msg = raw.partition(b"\n\n")
+    headers = {}
+    for l in head.split(b"\n"):
+        if l[:1] == b" ":
+            continue
+        k, _, v = l.partition(b" ")
+        headers.setdefault(k.decode(), v.decode("utf-8", "surrogateescape"))
+    return headers, msg
+
+
+def person(value, kind):
+    m = re.fullmatch(r"(.*) <(.*)> (\d+) ([+-]\d{4})", value)
+    if not m:
+        return {}
+    k = "AUTHOR" if kind == "author" else "COMMITTER"
+    return {f"GIT_{k}_NAME": m.group(1), f"GIT_{k}_EMAIL": m.group(2), f"GIT_{k}_DATE": f"@{m.group(3)} {m.group(4)}"}
+
+
+def commit_tree(g, c, tree_sha, parents, message=None):
+    headers, msg = commit_parts(g, c)
+    env = {**person(headers.get("author", ""), "author"), **person(headers.get("committer", ""), "committer")}
+    extra = ["-c", "i18n.commitEncoding=" + headers["encoding"]] if headers.get("encoding") else []
+    args = [*extra, "commit-tree", tree_sha]
+    for p in parents:
+        args += ["-p", p]
+    return g.text(*args, input=msg if message is None else message, env=env).strip()
+
+
+def write_objects(p, idx):
+    """New blobs, trees and commits. Returns {old commit: new commit} for
+    the commits that change."""
+    g = p.g
+    for old in list(p.blob_map):
+        if p.mode != "path":
+            p.blob_map[old] = g.text("hash-object", "-w", "--no-filters", "--stdin", input=p.new_data[old]).strip()
+    cmap = {}
+    env = {"GIT_INDEX_FILE": idx}
+    for c, parents in p.order:
+        newp = [cmap.get(x, x) for x in parents]
+        hits = [(f, ent) for f, ent in p.trees[c].items() if p.hit_entry(f, ent)]
+        if not hits and newp == parents and c not in p.messages:
+            continue
+        if hits:
+            g.run("read-tree", c, env=env)      # the temporary index only: never -u
+            gone = [f for f, ent in hits if p.blob_map.get(ent[1]) is None]
+            for i in range(0, len(gone), 200):
+                g.run("update-index", "--force-remove", "--", *gone[i:i + 200], env=env)
+            put = [f"{ent[0]},{p.blob_map[ent[1]]},{f}" for f, ent in hits if p.blob_map.get(ent[1])]
+            for i in range(0, len(put), 200):
+                args = []
+                for x in put[i:i + 200]:
+                    args += ["--cacheinfo", x]
+                g.run("update-index", *args, env=env)
+            t = g.text("write-tree", env=env).strip()
+        else:
+            t = commit_parts(g, c)[0]["tree"]
+        cmap[c] = commit_tree(g, c, t, newp, p.messages.get(c))
+    return cmap
+
+
+# ---------------------------------------------------------------- journal
+
+def journal(b):
+    j = b.load_json(b.PURGE_JOURNAL, None)
+    return j if isinstance(j, dict) else None
+
+
+def save_journal(b, j):
+    b.save_json(b.PURGE_JOURNAL, j)
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def rollback(b, g, j):
+    """Put refs and the log back as they were before the purge."""
+    for ref, old, new in j.get("refs", []):
+        cur = g.run("rev-parse", "-q", "--verify", ref, check=False).stdout.decode().strip()
+        if cur == new:
+            g.run("update-ref", "-m", "omarchy-changes purge: rolled back", ref, old, new)
+        elif cur != old:
+            raise RuntimeError(f"{ref} moved since the purge began; left as it is")
+    for name, text in (j.get("backup") or {}).items():
+        if text is not None:
+            b.atomic_write(os.path.join(b.DATA, name), text)
+    os.remove(b.PURGE_JOURNAL)
+
+
+def cleanup(b, g, j):
+    """Make the old objects unreachable for good and drop them; then check
+    that none of them is left."""
+    g.run("reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+    g.run("gc", "--prune=now", "--quiet")
+    for n in ("ORIG_HEAD", "COMMIT_EDITMSG", "MERGE_RR", "FETCH_HEAD"):
+        try:
+            os.remove(os.path.join(b.GITDIR, n))
+        except OSError:
+            pass
+    shutil.rmtree(os.path.join(b.GITDIR, "rr-cache"), ignore_errors=True)
+    old = [x for x in j.get("blobs", {})]
+    left = []
+    if old:
+        out = g.text("cat-file", "--batch-check=%(objectname) %(objecttype)", input=("\n".join(old) + "\n").encode())
+        left = [l.split()[0] for l in out.splitlines() if not l.endswith(" missing")]
+    return left
+
+
+def repair(b, g):
+    """Finish or roll back a purge that stopped half way. Returns what was done, or None."""
+    j = journal(b)
+    if j is None:
+        return None
+    if j.get("stage") in ("verified", "cleanup"):
+        left = cleanup(b, g, j)
+        os.remove(b.PURGE_JOURNAL)
+        return {"repaired": "completed", "old_blobs_left": len(left)}
+    rollback(b, g, j)
+    return {"repaired": "rolled_back"}
+
+
+def repair_now(b):
+    """For the timer and the other commands: repair under the lock."""
+    with b.Lock():
+        g = Git(b)
+        try:
+            return repair(b, g)
+        finally:
+            g.close()
+
+
+# ---------------------------------------------------------------- checks after the rewrite
+
+def grep_hits(p, commits):
+    """`git grep` over every commit for the purged lines or text. git grep
+    has no whole-line match for fixed strings: what it finds is checked
+    again, line by line. A text over several lines is left to the check of
+    every blob."""
+    pats = [x for x in p.target.items if b"\n" not in x]
+    if not pats or not commits:
+        return []
+    pf = os.path.join(p.g.scratch, "patterns")
+    with open(pf, "wb") as f:
+        f.write(b"\n".join(pats) + b"\n")
+    try:
+        found = []
+        for i in range(0, len(commits), 100):
+            r = p.g.run("grep", "-l", "-z", "-F", "-a", "-f", pf, *commits[i:i + 100], check=False)
+            if r.returncode == 0:
+                found += [x for x in r.stdout.decode("utf-8", "surrogateescape").split("\0") if x]
+            elif r.returncode != 1:
+                raise RuntimeError("git grep: " + r.stderr.decode(errors="replace").strip()[:200])
+    finally:
+        os.remove(pf)
+    if not found or p.mode != "entry":
+        return found
+    data = contents(p.g, found)        # "<commit>:<path>" names a blob too
+    return [x for x in found if p.target.hit(data.get(x, b""))]
+
+
+def checks(b, p, j, entries, preview):
+    """Everything must hold before old objects are dropped. `entries` is the
+    log as it was before the purge. Returns the problems found (none: good)."""
+    g = p.g
+    bad = []
+    tree_now = g.text("rev-parse", "HEAD^{tree}").strip()
+    if tree_now != j["head_tree"]:
+        bad.append("HEAD^{tree} differs")
+    cmap = j["commits"]
+    # Every new commit holds the same tree as its old one, but for the purged blobs.
+    new_trees = {}
+    for c, _ in p.order:
+        n = cmap.get(c, c)
+        new_trees[n] = tree(g, n)
+        want = {}
+        for f, ent in p.trees[c].items():
+            if p.hit_entry(f, ent):
+                nb = p.blob_map.get(ent[1])
+                if nb:
+                    want[f] = (ent[0], nb)
+            else:
+                want[f] = ent
+        if new_trees[n] != want:
+            bad.append(f"tree of {n[:10]} is not the old one minus the purged content")
+            break
+    commits = [cmap.get(c, c) for c, _ in p.order]
+    if p.mode == "path":
+        if g.text("log", "--all", "--format=%H", "--", p.path).strip():
+            bad.append("the path is still in the history")
+    else:
+        if grep_hits(p, commits):
+            bad.append("git grep still finds the content")
+        if any(p.target.hit(x) for x in contents(g, reachable_blobs(g)).values()):
+            bad.append("a stored state still holds the content")
+        if p.target.hit(g.run("log", "--all", "--format=%B")):
+            bad.append("a commit message still holds the content")
+        # Only the entries the preview named read differently now.
+        after = p.changed_pairs(entries, new_trees, cmap)
+        if set(after) - set(preview):
+            bad.append("entries changed that the preview did not name")
+        stored = b.load_entries()
+        if any(p.target.hit(v.encode("utf-8", "surrogateescape")) for e in stored for v in entry_texts(e)):
+            bad.append("the log still holds the content")
+    return bad
+
+
+# ---------------------------------------------------------------- the log (entries.json)
+
+def entry_texts(e):
+    out = [e.get("title"), e.get("summary")]
+    out += [x.get("text") for x in e.get("prompts") or [] if isinstance(x, dict)]
+    out += [x.get(k) for x in e.get("commands") or [] if isinstance(x, dict) for k in ("cmd", "why")]
+    out += [x.get(k) for x in e.get("ops") or [] if isinstance(x, dict) for k in ("old", "new")]
+    out += list((e.get("notes") or {}).values()) if isinstance(e.get("notes"), dict) else []
+    return [x for x in out if isinstance(x, str) and x]
+
+
+def scrub_entry(t, e):
+    """Take the content out of an entry's own texts. True if any changed."""
+    before = json.dumps(e, sort_keys=True)
+    for k in ("title", "summary"):
+        if isinstance(e.get(k), str):
+            e[k] = t.scrub_str(e[k])
+    for x in e.get("prompts") or []:
+        if isinstance(x, dict):
+            x["text"] = t.scrub_str(x.get("text"))
+    for x in (e.get("commands") or []) + (e.get("ops") or []):
+        if isinstance(x, dict):
+            for k in ("cmd", "why", "old", "new"):
+                if isinstance(x.get(k), str):
+                    x[k] = t.scrub_str(x[k])
+    if isinstance(e.get("notes"), dict):
+        e["notes"] = {k: t.scrub_str(v) for k, v in e["notes"].items()}
+    return json.dumps(e, sort_keys=True) != before
+
+
+def rewrite_entries(b, p, entries, cmap, preview):
+    """Point every entry at the new commits; mark what can no longer be
+    undone; take the content out of the log's own texts or the path out of
+    the entries' file lists. Returns counts."""
+    out = {"dropped_commits": 0, "ops_cleared": 0} if p.mode == "path" else {"scrubbed_entries": 0}
+    for e in entries:
+        files = e.get("files") if isinstance(e.get("files"), dict) else None
+        if p.mode == "path":
+            keep = []
+            for c in e.get("commits", []):
+                fl = (files or {}).get(c) or b.commit_files(c)
+                left = [f for f in fl if not p.hit_path(f)]
+                if len(left) != len(fl):
+                    e["purged"] = sorted(set(e.get("purged") or []) | {p.path})
+                    if not left:
+                        out["dropped_commits"] += 1
+                        if files is not None:
+                            files.pop(c, None)
+                        continue
+                    if files is None:
+                        files = e["files"] = {}
+                    files[c] = left
+                keep.append(c)
+            e["commits"] = keep
+            if isinstance(e.get("notes"), dict):
+                e["notes"].pop("~/" + p.path, None)
+            for o in e.get("ops") or []:
+                if b.covered(b.rel_home(o.get("path", "")), [p.path]) and (o.get("old") or o.get("new")):
+                    o.pop("old", None)
+                    o.pop("new", None)
+                    o["cleared"] = True
+                    out["ops_cleared"] += 1
+        else:
+            if e["id"] in preview:
+                e["purged"] = sorted(set(e.get("purged") or []) | set(preview[e["id"]]))
+            out["scrubbed_entries"] += scrub_entry(p.target, e)
+        e["commits"] = [cmap.get(c, c) for c in e.get("commits", [])]
+        files = e.get("files") if isinstance(e.get("files"), dict) else None
+        if files is not None:
+            e["files"] = {cmap.get(c, c): v for c, v in files.items()}
+    return out
+
+
+def scrub_turns(b, t):
+    turns = b.load_json(b.TURNS, None)
+    if not isinstance(turns, dict):
+        return
+    new = {k: t.scrub_str(v) if k.startswith("text:") else v for k, v in turns.items()}
+    if new != turns:
+        b.save_json(b.TURNS, new)
+
+
+# ---------------------------------------------------------------- what still exists
+
+def backups(b, g, blobs, t=None):
+    """Copies of the data folder inside it (backup-*, say) that still hold
+    old states: found by the old objects in their repository, and, for a
+    text, in their copy of the log."""
+    out = []
+    for n in sorted(os.listdir(b.DATA)):
+        d = os.path.join(b.DATA, n)
+        if n == "repo" or n.startswith(".") or not os.path.isdir(d) or os.path.islink(d):
+            continue
+        held = 0
+        repo = os.path.join(d, "repo")
+        if blobs and os.path.isdir(os.path.join(repo, "objects")):
+            r = g.run("cat-file", "--batch-check=%(objectname) %(objecttype)", gitdir=repo,
+                      input=("\n".join(blobs) + "\n").encode(), check=False)
+            held = sum(1 for l in r.stdout.decode(errors="replace").splitlines() if l and not l.endswith(" missing"))
+        log = False
+        if t is not None:
+            for name in ("entries.json", "turns.json"):
+                try:
+                    with open(os.path.join(d, name), "rb") as f:
+                        log = log or t.hit(f.read())
+                except OSError:
+                    pass
+        if held or log:
+            out.append({"folder": b.short(d), "old_states": held, "log": log})
+    return out
+
+
+def other_files(b, t):
+    """Files of the data folder itself, beside the log, that hold the text."""
+    out = []
+    for n in sorted(os.listdir(b.DATA)):
+        full = os.path.join(b.DATA, n)
+        if n in ("entries.json", "purge-journal.json") or not os.path.isfile(full) or os.path.islink(full):
+            continue
+        try:
+            with open(full, "rb") as f:
+                if t.hit(f.read(MAX_DISK_BYTES)):
+                    out.append(n)
+        except OSError:
+            pass
+    return out
+
+
+def remains(b, g, p, named, old_blobs):
+    r = b.leftovers(named)
+    r["agent_logs"] = [b.short(d) for d in (os.path.join(b.HOME, ".claude/projects"), os.path.join(b.HOME, ".grok/sessions"))
+                       if os.path.isdir(d)]
+    r["backups"] = backups(b, g, old_blobs, p.target)
+    if p.target is not None:
+        r["data_files"] = other_files(b, p.target)
+    return r
+
+
+# ---------------------------------------------------------------- purge
+
+def purge(b, mode, value, dry=False, forget=False):
+    """Purge an entry's lines ("entry", value = id), a text ("text") or a
+    note-only path ("path"). Returns the report as a dict."""
+    t0 = time.monotonic()
+    with b.Lock():
+        g = Git(b)
+        try:
+            res = _purge(b, g, mode, value, dry, forget)
+        except RuntimeError as err:
+            res = {"ok": False, "error": b.tr("purge.failed", str(err)[:300])}
+        finally:
+            g.close()
+    res["seconds"] = round(time.monotonic() - t0, 2)
+    return res
+
+
+def _purge(b, g, mode, value, dry, forget):
+    out = {"ok": True, "dry_run": dry, "mode": mode}
+    if dry and journal(b) is not None:
+        return {**out, "ok": False, "error": b.tr("error.purgePending")}
+    fixed = repair(b, g)
+    if fixed:
+        out["repair"] = fixed
+    if not head_commit(g):
+        return {"ok": False, "mode": mode, "error": b.tr("purge.nothing")}
+    entries = b.load_entries()
+    e = None
+    if mode == "entry":
+        e = b.find_entry(entries, value)
+        if not e:
+            return {"ok": False, "mode": mode, "id": value, "error": b.tr("error.notFound")}
+        out.update(id=value, title=b.shown_title(e))
+        p = Plan(b, g, "entry")
+        lines = added_lines(g, b, e, p.parent)
+        if not lines:
+            return {**out, "ok": False, "error": b.tr("purge.noLines")}
+        plan_text(p, lines)
+        out["lines"] = len(lines)
+    elif mode == "text":
+        raw = value.encode("utf-8", "surrogateescape") if isinstance(value, str) else b""
+        if len(raw.strip()) < MIN_TEXT:
+            return {**out, "ok": False, "error": b.tr("purge.short", MIN_TEXT)}
+        p = Plan(b, g, "text")
+        plan_text(p, [raw])
+    else:
+        # Git objects only: the file on disk is never read, not even looked at.
+        rel = (b.home_paths([value]) or [""])[0] if isinstance(value, str) else ""
+        out["path"] = "~/" + rel if rel else value
+        if not rel or not b.covered(rel, b.NOTE_ONLY):
+            return {**out, "ok": False, "error": b.tr("purge.notNoteOnly")}
+        if g.text("ls-tree", "-r", "--name-only", "HEAD", "--", rel).strip() or g.text("ls-files", "--", rel).strip():
+            return {**out, "ok": False, "error": b.tr("purge.stillRecorded")}
+        p = Plan(b, g, "path")
+        plan_path(p, rel)
+    if not p.blob_map and not p.messages:
+        return {**out, "ok": False, "error": b.tr("purge.nothing")}
+
+    head = head_commit(g)
+    if p.mode != "path":
+        in_head = sorted(f for f, ent in p.trees.get(head, {}).items() if p.hit_entry(f, ent))
+        if in_head:
+            return {**out, "ok": False, "error": b.tr("purge.inHead"), "files": [shown(b, f) for f in in_head]}
+        disk = on_disk(b, p)
+        if disk:
+            return {**out, "ok": False, "error": b.tr("purge.onDisk"), "files": [shown(b, f) for f in disk]}
+    ref = head_ref(g)
+    if not ref:
+        return {**out, "ok": False, "error": b.tr("purge.refs", "HEAD")}
+    rewritten = p.rewritten()
+    moved = set(rewritten)
+    refs = []
+    # Branches are moved to the new commits; anything else that points into
+    # the history (a tag, say) would keep the old content alive.
+    for l in g.text("for-each-ref", "--format=%(refname)%00%(objectname)%00%(*objectname)").splitlines():
+        name, sha, peeled = (l.split("\0") + ["", ""])[:3]
+        if (peeled or sha) not in moved:
+            continue
+        if not name.startswith("refs/heads/") or peeled:
+            return {**out, "ok": False, "error": b.tr("purge.refs", name)}
+        refs.append(name)
+    preview = p.changed_pairs(entries)
+    old_blobs = sorted(p.blob_map)
+    out.update(blobs=len(old_blobs), commits=len(p.commits_with()), rewritten=len(rewritten),
+               entries=[{"id": x["id"], "title": b.shown_title(x), "paths": [shown(b, f) for f in preview[x["id"]]]}
+                        for x in entries if x["id"] in preview][:200],
+               entries_count=len(preview), not_undoable=sum(len(v) for v in preview.values()))
+    if p.target is not None:
+        out["scrubbed_entries"] = sum(1 for x in json.loads(json.dumps(entries)) if scrub_entry(p.target, x))
+    named = [x for x in entries if x["id"] in preview or (e is not None and x["id"] == e["id"])]
+    out["remains"] = remains(b, g, p, named, old_blobs)
+    if dry:
+        return out
+    before = json.loads(json.dumps(entries))      # the log as the checks compare it
+
+    # 1. New objects (nothing refers to them yet).
+    cmap = write_objects(p, g.index)
+    step_done("objects")
+    # 2. The journal: old -> new, and the log as it was.
+    j = {"version": 1, "mode": p.mode, "stage": "journal", "time": b.iso(b.now()),
+         "head_tree": g.text("rev-parse", "HEAD^{tree}").strip(),
+         "refs": [[r, g.text("rev-parse", r).strip(), None] for r in refs],
+         "commits": cmap, "blobs": {k: v for k, v in p.blob_map.items()},
+         "backup": {"entries.json": read_file(b.ENTRIES), "turns.json": read_file(b.TURNS)}}
+    for r in j["refs"]:
+        r[2] = cmap.get(r[1], r[1])
+    save_journal(b, j)
+    step_done("journal")
+    try:
+        # 3. The refs, each guarded by its old value.
+        for r, old, new in j["refs"]:
+            if new != old:
+                g.run("update-ref", "-m", "omarchy-changes purge", r, new, old)
+        j["stage"] = "refs"
+        save_journal(b, j)
+        step_done("refs")
+        # 4. The log: commits, file lists, marks, texts.
+        counts = rewrite_entries(b, p, entries, cmap, preview)
+        b.save_entries(entries)
+        if p.target is not None:
+            scrub_turns(b, p.target)
+        j["stage"] = "entries"
+        save_journal(b, j)
+        step_done("entries")
+        # 5. Checks: on failure everything goes back, and nothing is lost yet.
+        bad = checks(b, p, j, before, preview)
+    except Exception as err:
+        bad = [str(err)[:300] or type(err).__name__]
+    if bad:
+        try:
+            rollback(b, g, j)
+        except Exception as err:
+            # The journal stays: the next run tries again.
+            return {**out, "ok": False, "error": b.tr("error.purgePending") + f" ({str(err)[:200]})"}
+        return {**out, "ok": False, "error": b.tr("purge.failed", "; ".join(bad))}
+    j["stage"] = "verified"
+    j.pop("backup", None)        # the old log holds the content: gone now
+    save_journal(b, j)
+    step_done("checks")
+    # 6. Clean up: the old objects go for good.
+    left = cleanup(b, g, j)
+    step_done("cleanup")
+    os.remove(b.PURGE_JOURNAL)
+    out.update(counts)
+    out["old_blobs_left"] = len(left)
+    out["head_tree_same"] = True
+    out["remains"]["backups"] = backups(b, g, old_blobs, p.target)
+    if forget and e is not None:
+        entries = b.load_entries()
+        x = b.find_entry(entries, e["id"])
+        if x is not None:
+            b.forget_entries(entries, [x], b.now())
+            b.save_entries(entries)
+            out["forgotten"] = True
+    return out
+
+
+def main(b, args):
+    """`omarchy-changes purge ...`: parse, run, return the report."""
+    dry = "--dry-run" in args
+    if "--repair" in args:
+        with b.Lock():
+            g = Git(b)
+            try:
+                done = repair(b, g)
+            finally:
+                g.close()
+        return {"ok": True, **(done or {"repaired": "nothing"})}
+    for flag, mode in (("--text", "text"), ("--path", "path")):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 >= len(args):
+                return {"ok": False, "error": f"{flag} takes a value"}
+            return purge(b, mode, args[i + 1], dry)
+    ids = [x for x in args if not x.startswith("--")]
+    if len(ids) != 1:
+        return {"ok": False, "error": "purge ID | --text TEXT | --path PATH [--dry-run] [--forget] | --repair"}
+    return purge(b, "entry", ids[0], dry, forget="--forget" in args)
+
+
+if __name__ == "__main__":
+    import importlib.machinery
+    import importlib.util
+    here = os.path.dirname(os.path.realpath(__file__))
+    loader = importlib.machinery.SourceFileLoader("omarchy_changes", os.path.join(here, "omarchy-changes"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    backend = importlib.util.module_from_spec(spec)
+    loader.exec_module(backend)
+    res = main(backend, sys.argv[1:])
+    json.dump(res, sys.stdout, ensure_ascii=False, indent=1)
+    print()
+    sys.exit(0 if res.get("ok") else 1)
