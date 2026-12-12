@@ -5,13 +5,14 @@ import qs.Commons as Commons
 // One changed thing (a file, the package list, the commands that ran): a
 // clickable header line with +added/−removed counts, an optional one-line
 // note, and the real lines – diff, file content or commands – when expanded.
-// Secret values arrive masked (`s`) with the original beside it (`r`); a
-// click on such a line shows or hides the original.
+// Secret values arrive masked (`s`, marked `m`); a click on such a line
+// fetches the original through the panel (`reveal`) and shows or hides it.
 Column {
   id: block
 
   property var model: ({})
   property string uid: ""
+  property string entryId: ""          // "" in the comparison view
   property bool expanded: false
   property bool showNote: true
   property var panel: null
@@ -153,7 +154,7 @@ Column {
             id: row
             required property var modelData
             required property int index
-            readonly property bool secret: modelData.r !== undefined
+            readonly property bool secret: modelData.m === 1 || modelData.r !== undefined
             readonly property bool hunk: modelData.t === "@"
             readonly property string rkey: block.uid + "#" + index
             readonly property bool shown: secret && block.panel && block.panel.revealed[rkey] === true
@@ -179,14 +180,15 @@ Column {
               color: block.lineColor(row.modelData.t)
               opacity: row.hunk ? 0.5 : (row.modelData.t === " " ? 0.72 : 1)
               text: (row.hunk ? "" : row.modelData.t + " ")
-                    + (row.shown ? row.modelData.r : row.modelData.s)
+                    + (!row.shown ? row.modelData.s : row.modelData.r !== undefined ? row.modelData.r
+                       : block.panel.rawLine(block.entryId, block.model.key, row.index) || row.modelData.s)
                     + (row.secret ? (row.shown ? "   \u{F06D1}" : "   \u{F06D0}") : "")
             }
             MouseArea {
               anchors.fill: parent
               enabled: row.secret
               cursorShape: Qt.PointingHandCursor
-              onClicked: if (block.panel) block.panel.toggleReveal(row.rkey)
+              onClicked: if (block.panel) block.panel.revealLine(block.entryId, row.rkey)
             }
           }
         }

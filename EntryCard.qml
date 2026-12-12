@@ -6,7 +6,9 @@ import qs.Ui
 // One entry of the history, drawn on a timeline: time on the left, a dot in
 // the colour of who made the change on the rail, the short statement on the
 // right. Expanded it becomes a card with a meta line (who, when, how much),
-// the summary, the request that started it and the changed things.
+// the summary, the request that started it and the changed things. A
+// private entry shows only who, when and how many files until "Show"
+// fetches the rest.
 Item {
   id: card
 
@@ -30,7 +32,13 @@ Item {
   readonly property color kindColor: entry.kind === "agent" ? Commons.Color.accent
                                    : entry.kind === "manual" ? Commons.Color.warning
                                    : Qt.rgba(Commons.Color.popups.text.r, Commons.Color.popups.text.g, Commons.Color.popups.text.b, 0.6)
+  readonly property bool isPrivate: entry.private === true
+  readonly property var shown: isPrivate && panel && panel.shownPrivate[entry.id] ? panel.detailsFor(entry) : null
+  readonly property bool hidden: isPrivate && !shown
+  // Title, summary, request and items: the entry's own, or a private one's once shown.
+  readonly property var content: shown || entry
   readonly property int fileCount: {
+    if (entry.fileCount !== undefined) return entry.fileCount
     var n = 0
     var items = entry.items || []
     for (var i = 0; i < items.length; i++) if (items[i].kind !== "command") n++
@@ -166,7 +174,7 @@ Item {
         anchors.left: parent.left
         anchors.right: badges.left
         anchors.rightMargin: Style.space(8)
-        text: card.entry.title || ""
+        text: (card.isPrivate ? "\u{F033E}  " : "") + (card.content.title || "")
         wrapMode: Text.Wrap
         font.pixelSize: Style.font.subtitle
         font.bold: card.expanded
@@ -221,20 +229,53 @@ Item {
         font.pixelSize: Style.font.caption
       }
 
+      // Private: why, and the choice to show it or to make it normal again.
+      Row {
+        visible: card.isPrivate
+        width: parent.width
+        spacing: Style.space(10)
+        Txt {
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.catalog && card.isPrivate
+                ? "\u{F033E}  " + card.catalog.t("private.why").arg(card.entry.why || "") + (card.hidden ? "  ·  " + card.catalog.t("private.hidden") : "")
+                : ""
+          dim: 1.4
+          font.pixelSize: Style.font.caption
+        }
+        Button {
+          bordered: true
+          text: card.catalog ? card.catalog.t(card.hidden ? "private.show" : "private.hide") : ""
+          iconText: card.hidden ? "\u{F0208}" : "\u{F0209}"
+          fontSize: Style.font.caption
+          iconSize: Style.font.bodySmall
+          onClicked: if (card.panel) card.panel.togglePrivate(card.entry.id)
+        }
+      }
+
+      Txt {
+        width: parent.width
+        visible: !card.isPrivate && (card.entry.hint || "") !== ""
+        text: card.entry.hint || ""
+        wrapMode: Text.Wrap
+        dim: 1.9
+        font.pixelSize: Style.font.caption
+        font.italic: true
+      }
+
       Txt {
         width: parent.width
         visible: text !== ""
-        text: card.entry.summary || (card.entry.pending && card.catalog ? card.catalog.t("pending") : "")
+        text: card.content.summary || (card.entry.pending && !card.isPrivate && card.catalog ? card.catalog.t("pending") : "")
         wrapMode: Text.Wrap
-        dim: card.entry.summary ? 1.1 : 1.8
-        font.italic: !card.entry.summary
+        dim: card.content.summary ? 1.1 : 1.8
+        font.italic: !card.content.summary
         lineHeight: 1.15
       }
 
       // The request that started it, as a quote.
       Item {
         width: parent.width
-        visible: card.entry.kind === "agent" && (card.entry.prompts || []).length > 0
+        visible: card.entry.kind === "agent" && (card.content.prompts || []).length > 0
         height: visible ? quote.implicitHeight : 0
         Rectangle {
           width: Style.space(2)
@@ -247,7 +288,7 @@ Item {
           x: Style.space(10)
           width: parent.width - x
           text: card.catalog && parent.visible
-                ? card.catalog.t("request").arg(String(card.entry.prompts[0]).slice(0, 240) + (String(card.entry.prompts[0]).length > 240 ? " …" : ""))
+                ? card.catalog.t("request").arg(String(card.content.prompts[0]).slice(0, 240) + (String(card.content.prompts[0]).length > 240 ? " …" : ""))
                 : ""
           wrapMode: Text.Wrap
           dim: 1.7
@@ -257,7 +298,7 @@ Item {
       }
 
       Repeater {
-        model: card.expanded ? (card.entry.items || []) : []
+        model: card.expanded ? (card.content.items || []) : []
 
         ItemBlock {
           required property var modelData
@@ -265,6 +306,7 @@ Item {
           width: parent.width
           model: modelData
           uid: key
+          entryId: card.entry.id
           panel: card.panel
           catalog: card.catalog
           expanded: card.panel ? card.panel.isOpen("i:" + key, card.level >= 3) : false
@@ -297,11 +339,19 @@ Item {
           onClicked: card.panel.planUndo(card.entry.id)
         }
         Txt {
-          visible: !card.entry.undoable && (card.entry.items || []).length > 0 && card.entry.kind !== "system"
+          visible: !card.entry.undoable && card.fileCount > 0 && card.entry.kind !== "system"
           text: card.catalog ? card.catalog.t("undo.unavailable") : ""
           dim: 2
           font.pixelSize: Style.font.caption
           font.italic: true
+        }
+        // Same as the key p.
+        Button {
+          text: card.catalog ? card.catalog.t(card.isPrivate ? "private.unmake" : "private.make") : ""
+          iconText: card.isPrivate ? "\u{F033F}" : "\u{F033E}"
+          fontSize: Style.font.caption
+          iconSize: Style.font.bodySmall
+          onClicked: if (card.panel) card.panel.markEntry(card.entry.id, !card.isPrivate)
         }
       }
 

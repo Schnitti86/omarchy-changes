@@ -49,6 +49,13 @@ Panel {
   property var opens: ({})
   property var revealed: ({})
 
+  // Shown only on request, fetched with `reveal`: a private entry's title,
+  // request and lines, and the originals of masked lines. The big JSON has
+  // neither. Keyed by entry id, "#baseline" for the comparison view.
+  property var details: ({})
+  property var shownPrivate: ({})
+  property string revealLineKey: ""
+
   // "Seen" bookkeeping: lastSeen is persisted; freshSince is what this
   // viewing compares against, so new entries stay marked while it is open.
   property real lastSeen: 0
@@ -69,6 +76,52 @@ Panel {
     var m = Object.assign({}, revealed)
     m[key] = !m[key]
     revealed = m
+  }
+  function detailsKey(id) { return id ? id : "#baseline" }
+  // Details still match an entry until it changes again (a later recording).
+  function detailsFor(e) {
+    var d = details[detailsKey(e ? e.id : "")]
+    return d && (!e || d.end === e.end) ? d : null
+  }
+  function fetchDetails(id, lineKey) {
+    if (revealProc.running) return
+    revealLineKey = lineKey
+    revealProc.wanted = id
+    revealProc.command = backendCommand(id ? ["reveal", id] : ["reveal", "--baseline"])
+    revealProc.running = true
+  }
+  function revealLine(entryId, key) {
+    if (revealed[key] || detailsFor(entryId ? entryById(entryId) : null)) toggleReveal(key)
+    else fetchDetails(entryId, key)
+  }
+  function rawLine(entryId, itemKey, index) {
+    var d = details[detailsKey(entryId)]
+    var items = d && d.items ? d.items : []
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].key !== itemKey) continue
+      var l = (items[i].lines || [])[index]
+      return l ? (l.r !== undefined ? l.r : l.s) : ""
+    }
+    return ""
+  }
+  function togglePrivate(id) {
+    var m = Object.assign({}, shownPrivate)
+    if (m[id]) { delete m[id]; shownPrivate = m; return }
+    if (detailsFor(entryById(id))) { m[id] = true; shownPrivate = m; return }
+    fetchDetails(id, "")
+  }
+  // `p`: private or normal, the user's own choice (it wins over detection).
+  function markEntry(id, makePrivate) {
+    if (markProc.running || !id) return
+    var m = Object.assign({}, shownPrivate)
+    delete m[id]
+    shownPrivate = m
+    markProc.command = backendCommand(["mark", String(id), makePrivate ? "private" : "normal"])
+    markProc.running = true
+  }
+  function markCursor() {
+    var e = entryById(cursorId)
+    if (e) markEntry(e.id, !e.private)
   }
   function setLevel(l) {
     level = l
@@ -106,6 +159,8 @@ Panel {
   }
   function close() {
     revealed = ({})
+    details = ({})
+    shownPrivate = ({})
     undoPlan = null
     undoResult = null
     root.controller.hide()
@@ -360,6 +415,40 @@ Panel {
   }
 
   Process {
+    id: revealProc
+    property string wanted: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var res = null
+        try { res = JSON.parse(String(text || "")) } catch (e) { res = null }
+        if (!res || res.ok !== true) return
+        var id = revealProc.wanted
+        var d = Object.assign({}, root.details)
+        d[root.detailsKey(id)] = res
+        root.details = d
+        if (root.revealLineKey) {
+          var r = Object.assign({}, root.revealed)
+          r[root.revealLineKey] = true
+          root.revealed = r
+        } else if (id) {
+          var s = Object.assign({}, root.shownPrivate)
+          s[id] = true
+          root.shownPrivate = s
+        }
+      }
+    }
+  }
+
+  Process {
+    id: markProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.refresh()
+    }
+  }
+
+  Process {
     id: setupProc
     stdout: StdioCollector {
       waitForEnd: true
@@ -458,6 +547,7 @@ Panel {
         }
         else if (t === "r") root.refresh()
         else if (t === "u" && root.view === "history") root.undoCursor()
+        else if (t === "p" && root.view === "history") root.markCursor()
         else if (t === "y" && root.undoPlan) root.confirmUndo()
       }
 
