@@ -585,39 +585,54 @@ class EndToEnd(Sandbox):
         self.assertEqual([n for n in os.listdir(self.path(".config/hypr")) if n.endswith(".tmp")], [])
 
 
+def grok_rows(sid, t, prompt, path, prompt_id="prompt-1", model="grok-9.1", first=1, old="", new="alias ll='ls -l'",
+              done=True, status="completed", call="call-1", index=0):
+    """Made-up lines of a Grok session log (updates.jsonl) in the shape Grok
+    writes them: times in seconds, the request id only in the tool calls'
+    _meta, the outcome of a tool call in an update of its own."""
+    def row(n, update, **meta):
+        return {"timestamp": t + n, "timestamp_us": (t + n) * 1000000, "method": "_x.ai/session/update",
+                "params": {"sessionId": sid, "update": update,
+                           "_meta": {"eventId": f"{sid}-{first + n}", "agentTimestampMs": (t + n) * 1000, **meta}}}
+    rows = []
+    if prompt:
+        rows.append(row(0, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt},
+                            "_meta": {"modelId": model, "promptIndex": index}}))
+    rows += [
+        row(1, {"sessionUpdate": "tool_call", "toolCallId": call, "title": "edit",
+                "rawInput": {"file_path": path, "old_string": old, "new_string": new}}, promptId=prompt_id),
+        row(2, {"sessionUpdate": "tool_call_update", "toolCallId": call, "kind": "edit", "title": "Edit",
+                "content": [{"type": "diff", "path": path, "oldText": old, "newText": new}],
+                "locations": [{"path": path}],
+                "rawInput": {"variant": "SearchReplace", "file_path": path, "old_string": old, "new_string": new,
+                             "replace_all": False}}, promptId=prompt_id),
+    ]
+    if status:
+        rows.append(row(3, {"sessionUpdate": "tool_call_update", "toolCallId": call, "status": status}, promptId=prompt_id))
+    if done:
+        rows.append(row(4, {"sessionUpdate": "hook_execution", "event_name": "stop", "prompt_id": prompt_id, "runs": []}))
+        rows.append(row(5, {"sessionUpdate": "turn_completed", "prompt_id": prompt_id, "stop_reason": "end_turn"}))
+    return rows
+
+
 class Grok(Sandbox):
-    """Grok runs the Stop hook in ~/.claude/settings.json too. Until it has a
-    reader of its own, its changes are recorded at once as "by hand"."""
+    """Grok runs the Stop hook in ~/.claude/settings.json too, and has a
+    reader of its own: each Grok request becomes an entry of agent "grok"."""
 
     SID = "0a1b2c3d-0000-7000-8000-000000000001"
 
-    def grok_session(self, path, sid=SID, home=".grok"):
-        """A small, made-up Grok session log (updates.jsonl): times are numbers."""
-        t = int(time.time())
-
-        def row(n, update, **meta):
-            return {"timestamp": t + n, "timestamp_us": (t + n) * 1000000, "method": "_x.ai/session/update",
-                    "params": {"sessionId": sid, "update": update,
-                               "_meta": {"eventId": f"{sid}-{n}", "agentTimestampMs": (t + n) * 1000, **meta}}}
-        rows = [
-            row(1, {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Add an alias"},
-                    "_meta": {"modelId": "grok-test", "promptIndex": 0}}),
-            row(2, {"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "edit", "rawInput": {"path": path}},
-                promptId="prompt-1"),
-            row(3, {"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "kind": "edit", "title": "edit",
-                    "locations": [{"path": path}], "status": "completed"}, promptId="prompt-1"),
-            row(4, {"sessionUpdate": "turn_completed", "prompt_id": "prompt-1", "stop_reason": "end_turn"}),
-        ]
+    def grok_session(self, path, sid=SID, home=".grok", **kw):
+        rows = grok_rows(sid, int(time.time()), "Add an alias", path, **kw)
         rel = f"{home}/sessions/%2Ftmp%2Fproject/{sid}/updates.jsonl"
         self.write(rel, "".join(json.dumps(r) + "\n" for r in rows))
         return self.path(rel)
 
-    def payload(self, tp, reason="end_turn"):
+    def payload(self, tp, reason="end_turn", prompt_id="prompt-1"):
         """What Grok sends a Stop hook: camelCase keys plus Claude's snake_case ones."""
         return json.dumps({
             "hookEventName": "stop", "hook_event_name": "Stop", "sessionId": self.SID, "session_id": self.SID,
             "transcript_path": tp, "cwd": "/tmp/project", "workspaceRoot": "/tmp/project",
-            "timestamp": "2026-12-12T10:00:00Z", "permissionMode": "default", "promptId": "prompt-1",
+            "timestamp": "2026-12-12T10:00:00Z", "permissionMode": "default", "promptId": prompt_id,
             "reason": reason, "stopHookActive": False, "stop_hook_active": False,
             "lastAssistantMessage": "Done.", "backgroundTasks": [], "sessionCrons": []})
 
@@ -634,7 +649,10 @@ class Grok(Sandbox):
     def entries_with(self, label):
         return [e for e in self.cli_json("json")["entries"] if any(i["label"] == label for i in e["items"])]
 
-    def test_grok_turn_is_recorded_at_once_and_never_given_to_claude(self):
+    def agents_of(self, label):
+        return [(e["kind"], e["agent"]["name"]) for e in self.entries_with(label)]
+
+    def test_grok_turn_is_its_own_entry_and_never_given_to_claude(self):
         self.cli_json("setup", "--no-timer")
         # Claude Code is busy with one file, Grok changes another.
         claude_tp = self.claude_session("claude-1", "Bigger gaps", self.path(".config/hypr/hyprland.conf"), "gaps = 5", "gaps = 9")
@@ -646,22 +664,26 @@ class Grok(Sandbox):
         self.wait_background()
         self.assertNotIn("Traceback", self.read(".local/share/omarchy-changes/hook.log"))
         grok = self.entries_with("~/.bashrc")
-        self.assertEqual([e["kind"] for e in grok], ["manual"])
-        self.assertEqual(grok[0]["title"], "Changed: .bashrc")
-        self.assertEqual([e["kind"] for e in self.entries_with("~/.config/hypr/hyprland.conf")], ["agent"])
+        self.assertEqual(self.agents_of("~/.bashrc"), [("agent", "grok")])
+        self.assertEqual(grok[0]["title"], "Add an alias")
+        self.assertEqual(grok[0]["agent"]["modelLabel"], "Grok 9.1")
+        self.assertTrue(grok[0]["id"].startswith(f"grok-{self.SID}@"), grok[0]["id"])
+        # Claude Code's session, busy at the same time, gets its own file.
+        self.assertEqual(self.agents_of("~/.config/hypr/hyprland.conf"), [("agent", "claude")])
 
         # Claude Code's own Stop hook comes later and takes nothing of Grok's.
         self.run_cli("record", "claude-1", claude_tp)
-        self.assertEqual([e["kind"] for e in self.entries_with("~/.bashrc")], ["manual"])
+        self.assertEqual(self.agents_of("~/.bashrc"), [("agent", "grok")])
         self.assertEqual(len(self.cli_json("json")["entries"]), 2)
 
-        # The Stop that Grok sends when the session ends records what is left.
+        # The Stop that Grok sends when the session ends (no request id)
+        # records what is left; nobody names it, so it is "by hand".
         self.write(".bashrc", "alias ll='ls -la'\n")
-        self.run_cli("hook", stdin=self.payload(tp, reason="shutdown"))
+        self.run_cli("hook", stdin=self.payload(tp, reason="shutdown", prompt_id=None))
         self.wait_background()
-        self.assertEqual([e["kind"] for e in self.entries_with("~/.bashrc")], ["manual", "manual"])
+        self.assertEqual(sorted(self.agents_of("~/.bashrc")), [("agent", "grok"), ("manual", "human")])
         # Nothing changed since: a second Stop adds nothing.
-        self.run_cli("hook", stdin=self.payload(tp, reason="shutdown"))
+        self.run_cli("hook", stdin=self.payload(tp, reason="shutdown", prompt_id=None))
         self.wait_background()
         self.assertEqual(len(self.cli_json("json")["entries"]), 3)
         self.assertNotIn("Traceback", self.read(".local/share/omarchy-changes/hook.log"))
@@ -682,7 +704,9 @@ class Grok(Sandbox):
         self.write(".bashrc", "alias ll='ls -l'\n")
         r = self.run_cli("record", self.SID, tp)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([e["kind"] for e in self.entries_with("~/.bashrc")], ["manual"])
+        # Read as Claude Code's, it holds nothing; Grok's own reader still
+        # finds the busy Grok session that names the file.
+        self.assertEqual(self.agents_of("~/.bashrc"), [("agent", "grok")])
 
     def test_timer_waits_while_grok_is_busy(self):
         self.cli_json("setup", "--no-timer", "--no-claude-hook")
@@ -697,7 +721,366 @@ class Grok(Sandbox):
         self.run_cli("auto", env={"GROK_HOME": self.path("grok-home")})
         self.assertEqual(self.cli_json("json")["entries"], [])
         self.run_cli("auto")
-        self.assertEqual([e["kind"] for e in self.entries_with("~/.bashrc")], ["manual"])
+        self.assertEqual(self.agents_of("~/.bashrc"), [("manual", "human")])
+
+
+def claude_rows(prompt, prompt_id, t0, edits=(), model="claude-opus-9-1", sidechain=False, agent_id=None):
+    """Made-up lines of a Claude Code transcript: the request (a user line
+    with promptId), then one assistant line per edit and the tool result (a
+    user line with the same promptId). In a subagent's transcript every line
+    is a sidechain and its first user line is the main agent's order."""
+    base = {"isSidechain": sidechain, "sessionId": "x"}
+    if agent_id:
+        base["agentId"] = agent_id
+    rows = [dict(base, type="user", promptId=prompt_id, timestamp=f"2026-01-02T10:{t0:02d}:00Z",
+                 message={"role": "user", "content": prompt})]
+    for n, (path, old, new) in enumerate(edits, 1):
+        rows.append(dict(base, type="assistant", timestamp=f"2026-01-02T10:{t0:02d}:{n * 2:02d}Z",
+                         message={"model": model, "content": [
+                             {"type": "tool_use", "id": f"t{n}", "name": "Edit",
+                              "input": {"file_path": path, "old_string": old, "new_string": new}}]}))
+        rows.append(dict(base, type="user", promptId=prompt_id, timestamp=f"2026-01-02T10:{t0:02d}:{n * 2 + 1:02d}Z",
+                         message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t{n}", "content": "ok"}]}))
+    if not edits:
+        rows.append(dict(base, type="assistant", timestamp=f"2026-01-02T10:{t0:02d}:01Z",
+                         message={"model": model, "content": [{"type": "text", "text": "Done."}]}))
+    return rows
+
+
+class Agents(Sandbox):
+    """Phase 1: entries know which agent, model and subagents made them."""
+
+    def jsonl(self, rel, rows, mode="w"):
+        os.makedirs(os.path.dirname(self.path(rel)), exist_ok=True)
+        with open(self.path(rel), mode) as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+        return self.path(rel)
+
+    def stored(self):
+        with open(self.path(".local/share/omarchy-changes/entries.json")) as f:
+            return json.load(f)
+
+    def test_model_labels(self):
+        m = load_backend(self.home)
+        for raw, want in [("claude-opus-5-5", "Opus 5.5"), ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+                          ("claude-opus-4-6[1m]", "Opus 4.6"), ("grok-4.7-build", "Grok 4.7"), ("grok-4", "Grok 4"),
+                          ("gpt-5", "GPT 5"), ("odd model", "odd model"), ("", ""), (None, "")]:
+            self.assertEqual(m.model_label(raw), want, raw)
+
+    def test_subagents_in_both_folders_count_but_never_ask(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf, bashrc, extra = (self.path(".config/hypr/hyprland.conf"), self.path(".bashrc"),
+                               self.path(".config/hypr/extra.conf"))
+        tp = self.jsonl(".claude/projects/p/main.jsonl",
+                        claude_rows("Tidy up my config", "p1", 0, [(conf, "gaps = 5", "gaps = 9")]))
+        # Two subagents: their first user line is an order from the main
+        # agent, written like a request, with the main request's promptId.
+        self.jsonl(".claude/projects/p/main/subagents/agent-a1.jsonl",
+                   claude_rows("Order: add an alias", "p1", 1, [(bashrc, "", "alias ll='ls -l'")],
+                               model="claude-haiku-9-1", sidechain=True, agent_id="a1"))
+        self.jsonl(".claude/projects/p/main/subagents/workflows/wf_1/agent-a2.jsonl",
+                   claude_rows("Order: add a file", "p1", 2, [(extra, "", "x = 1")],
+                               model="claude-haiku-9-1", sidechain=True, agent_id="a2"))
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        self.write(".bashrc", "alias ll='ls -l'\n")
+        self.write(".config/hypr/extra.conf", "x = 1\n")
+        r = self.run_cli("record", "main", tp)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        entries = self.cli_json("json")["entries"]
+        self.assertEqual(len(entries), 1, [e["title"] for e in entries])
+        e = entries[0]
+        self.assertEqual(e["prompts"], ["Tidy up my config"], "a subagent's order is not a request")
+        self.assertEqual({i["label"] for i in e["items"]},
+                         {"~/.config/hypr/hyprland.conf", "~/.bashrc", "~/.config/hypr/extra.conf"})
+        self.assertEqual((e["agent"]["name"], e["agent"]["modelLabel"], e["agent"]["models"], e["agent"]["subagents"]),
+                         ("claude", "Opus 9.1", ["Haiku 9.1"], 2))
+        stored = self.stored()[0]
+        self.assertEqual(stored["schema"], 2)
+        self.assertEqual(stored["agent"], {"name": "claude", "session": "main", "prompt_id": "p1",
+                                           "model": "claude-opus-9-1", "models": ["claude-opus-9-1", "claude-haiku-9-1"],
+                                           "subagents": 2})
+        # Every file has a cursor of its own; a second Stop reads nothing twice.
+        with open(self.path(".local/share/omarchy-changes/offsets.json")) as f:
+            offsets = json.load(f)
+        self.assertEqual(len([k for k in offsets if k.startswith("file:")]), 3)
+        self.run_cli("record", "main", tp)
+        self.assertEqual(self.stored()[0]["agent"]["subagents"], 2)
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_claude_and_grok_at_once_get_one_entry_each(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf, bashrc = self.path(".config/hypr/hyprland.conf"), self.path(".bashrc")
+        tp = self.jsonl(".claude/projects/p/c1.jsonl", claude_rows("Bigger gaps", "cp1", 0, [(conf, "gaps = 5", "gaps = 9")]))
+        sid = "0a1b2c3d-0000-7000-8000-000000000002"
+        gtp = self.jsonl(f".grok/sessions/%2Ftmp/{sid}/updates.jsonl",
+                         grok_rows(sid, int(time.time()), "Add an alias", bashrc, prompt_id="gp1"))
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        self.write(".bashrc", "alias ll='ls -l'\n")
+        # Claude Code stops first: it takes its file, Grok's goes to Grok.
+        self.run_cli("record", "c1", tp)
+        by = {e["agent"]["name"]: e for e in self.cli_json("json")["entries"]}
+        self.assertEqual(set(by), {"claude", "grok"})
+        self.assertEqual([i["label"] for i in by["claude"]["items"]], ["~/.config/hypr/hyprland.conf"])
+        self.assertEqual([i["label"] for i in by["grok"]["items"]], ["~/.bashrc"])
+        # Grok's Stop comes later: same request, same entry, now with its prompt.
+        self.run_cli("record", sid, gtp, "--agent", "grok", "--prompt-id", "gp1")
+        entries = self.cli_json("json")["entries"]
+        self.assertEqual(len(entries), 2)
+        g = [e for e in entries if e["agent"]["name"] == "grok"][0]
+        self.assertEqual((g["title"], g["prompts"]), ("Add an alias", ["Add an alias"]))
+        stats = self.cli_json("json")["stats"]["agents"]
+        self.assertEqual({k: (v["entries"], v["files"]) for k, v in stats.items()}, {"claude": (1, 1), "grok": (1, 1)})
+
+    def test_grok_hook_comes_before_turn_completed(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        bashrc = self.path(".bashrc")
+        sid = "0a1b2c3d-0000-7000-8000-000000000003"
+        t = int(time.time())
+        rel = f".grok/sessions/%2Ftmp/{sid}/updates.jsonl"
+        # At the hook, the file has the request and its tool calls, not yet
+        # the turn_completed line; a failed edit is never recorded.
+        rows = grok_rows(sid, t, "Add an alias", bashrc, prompt_id="gp1", done=False)
+        rows += grok_rows(sid, t + 10, None, self.path(".config/hypr/never.conf"), prompt_id="gp1", done=False,
+                          status="failed", call="call-2", first=10)
+        gtp = self.jsonl(rel, rows)
+        self.write(".bashrc", "alias ll='ls -l'\n")
+        hook = {"hookEventName": "stop", "hook_event_name": "Stop", "sessionId": sid, "session_id": sid,
+                "transcript_path": gtp, "promptId": "gp1"}
+        self.run_cli("hook", stdin=json.dumps(hook))
+        self.wait_background()
+        self.assertNotIn("Traceback", self.read(".local/share/omarchy-changes/hook.log"))
+        stored = self.stored()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual((stored[0]["agent"]["name"], stored[0]["agent"]["prompt_id"], stored[0]["agent"]["model"]),
+                         ("grok", "gp1", "grok-9.1"))
+        self.assertEqual({o["path"] for o in stored[0]["ops"]} - {bashrc}, set(), "the failed edit is not there")
+        # turn_completed lands afterwards, then the session ends: no second entry.
+        self.jsonl(rel, [{"timestamp": t + 30, "params": {"sessionId": sid, "update": {
+            "sessionUpdate": "turn_completed", "prompt_id": "gp1", "stop_reason": "end_turn"}, "_meta": {}}}], mode="a")
+        self.run_cli("record", sid, gtp, "--agent", "grok")
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_grok_tool_call_still_running_holds_the_cursor(self):
+        m = load_backend(self.home)
+        bashrc = self.path(".bashrc")
+        sid = "0a1b2c3d-0000-7000-8000-000000000004"
+        t = int(time.time())
+        rows = grok_rows(sid, t, "Add an alias", bashrc, prompt_id="gp1", done=False, status=None)
+        gtp = self.jsonl(f".grok/sessions/%2Ftmp/{sid}/updates.jsonl", rows)
+        events, cur = m.ADAPTER_BY_NAME["grok"].read(gtp, {"line": 0})
+        self.assertEqual([e["type"] for e in events], ["prompt", "model"])
+        self.assertEqual(cur["line"], 2, "the cursor stops before the open tool call")
+        self.jsonl(f".grok/sessions/%2Ftmp/{sid}/updates.jsonl", [{"timestamp": t + 3, "params": {"sessionId": sid, "update": {
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"}, "_meta": {"promptId": "gp1"}}}],
+            mode="a")
+        events, cur = m.ADAPTER_BY_NAME["grok"].read(gtp, cur)
+        self.assertEqual([(e["type"], e.get("prompt_id")) for e in events], [("op", "gp1")])
+        self.assertEqual(cur, {"line": 4, "prompt_id": "gp1", "model": "grok-9.1"})
+
+    def test_broken_grok_lines_are_skipped(self):
+        m = load_backend(self.home)
+        sid = "0a1b2c3d-0000-7000-8000-000000000006"
+        rows = grok_rows(sid, int(time.time()), "Add an alias", self.path(".bashrc"), prompt_id="gp1")
+        broken = [b"not json\n", b"[1]\n", b"null\n", b'{"params": 7}\n', b'{"params": {"update": "x"}}\n',
+                  b'{"timestamp": "soon", "params": {"update": {"sessionUpdate": "user_message_chunk"}}}\n',
+                  b'{"timestamp": 5, "params": {"update": {"sessionUpdate": "tool_call_update", "kind": "edit", "rawInput": 7}}}\n',
+                  b'{"timestamp": 5, "params": {"update": {"sessionUpdate": "user_message_chunk", "content": [1]}}}\n']
+        gtp = self.path("updates.jsonl")
+        with open(gtp, "wb") as f:
+            f.write(b"".join(broken) + b"".join(json.dumps(r).encode() + b"\n" for r in rows) + b'{"half')
+        events, cur = m.ADAPTER_BY_NAME["grok"].read(gtp, {"line": 0})
+        self.assertEqual([e["type"] for e in events], ["prompt", "model", "op"])
+        self.assertEqual(events[0]["id"], "gp1", "the request gets its id from its tool calls")
+        self.assertEqual(cur["line"], len(broken) + len(rows))
+
+    def test_request_read_by_an_earlier_stop_is_kept(self):
+        """A Stop that changed nothing reads the request; the changes come
+        with a later Stop: the entry still quotes the request."""
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/hypr/hyprland.conf")
+        rows = claude_rows("Bigger gaps", "p1", 0, [(conf, "gaps = 5", "gaps = 9")])
+        tp = self.jsonl(".claude/projects/p/s5.jsonl", rows[:1])
+        self.run_cli("record", "s5", tp)
+        self.assertFalse(os.path.exists(self.path(".local/share/omarchy-changes/entries.json")) and self.stored())
+        self.jsonl(".claude/projects/p/s5.jsonl", rows[1:], mode="a")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        self.run_cli("record", "s5", tp)
+        e = self.cli_json("json")["entries"][0]
+        self.assertEqual((e["title"], e["prompts"], e["agent"]["name"]), ("Bigger gaps", ["Bigger gaps"], "claude"))
+
+    def test_switching_to_request_ids_in_the_middle_of_a_session(self):
+        """A session recorded by v1.0.x (cursor under the session id, turn by
+        time, no request ids) goes on under schema 2: the request it was on
+        keeps its entry, the next one gets a new entry."""
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/hypr/hyprland.conf")
+        first = claude_rows("Bigger gaps", "p1", 0, [(conf, "gaps = 5", "gaps = 9")])
+        tp = self.jsonl(".claude/projects/p/s1.jsonl", first[:3])
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        self.run_cli("record", "s1", tp)
+        # Make the data look like v1.0.1 left it.
+        data = ".local/share/omarchy-changes/"
+        entries = self.stored()
+        for e in entries:
+            e.pop("schema"), e.pop("agent")
+        turn = entries[0]["turn"]
+        self.write(data + "entries.json", json.dumps(entries))
+        self.write(data + "offsets.json", json.dumps({"s1": 3}))
+        self.write(data + "turns.json", json.dumps({"s1": turn}))
+        # The same request goes on, then a new one starts.
+        more = [{"type": "assistant", "timestamp": "2026-01-02T10:00:20Z", "message": {"model": "claude-opus-9-1", "content": [
+                    {"type": "tool_use", "id": "t9", "name": "Edit",
+                     "input": {"file_path": conf, "old_string": "border = 2", "new_string": "border = 3"}}]}},
+                {"type": "user", "promptId": "p1", "timestamp": "2026-01-02T10:00:21Z",
+                 "message": {"content": [{"type": "tool_result", "tool_use_id": "t9", "content": "ok"}]}}]
+        self.jsonl(".claude/projects/p/s1.jsonl", first[3:] + more, mode="a")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 3\n")
+        self.run_cli("record", "s1", tp)
+        stored = self.stored()
+        self.assertEqual(len(stored), 1, "no second entry for the same request")
+        self.assertEqual((stored[0]["agent"]["name"], stored[0]["agent"].get("prompt_id")), ("claude", "p1"))
+        self.assertEqual(len(stored[0]["commits"]), 2)
+        self.jsonl(".claude/projects/p/s1.jsonl", claude_rows("Thinner border", "p2", 5, [(conf, "border = 3", "border = 1")]),
+                   mode="a")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 1\n")
+        self.run_cli("record", "s1", tp)
+        stored = self.stored()
+        self.assertEqual([e["agent"].get("prompt_id") for e in stored], ["p1", "p2"])
+        self.assertEqual(stored[0]["id"], entries[0]["id"], "ids never change")
+
+    def test_claude_config_dir(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/hypr/hyprland.conf")
+        tp = self.jsonl("claude-elsewhere/projects/p/s2.jsonl", claude_rows("Bigger gaps", "p1", 0, [(conf, "gaps = 5", "gaps = 9")]))
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        env = {"CLAUDE_CONFIG_DIR": self.path("claude-elsewhere")}
+        # The timer sees the busy session there and waits.
+        self.run_cli("auto", env=env)
+        self.assertEqual(self.stored() if os.path.exists(self.path(".local/share/omarchy-changes/entries.json")) else [], [])
+        # Another session's Stop finds it there and gives it its file.
+        other = self.jsonl(".claude/projects/p/s3.jsonl", claude_rows("Just a question", "q1", 0))
+        self.run_cli("record", "s3", other, env=env)
+        e = self.cli_json("json")["entries"][0]
+        self.assertEqual((e["title"], e["agent"]["name"], e["agent"]["modelLabel"]), ("Bigger gaps", "claude", "Opus 9.1"))
+        # A hook without a transcript path is still found by its session id.
+        m = load_backend(self.home)
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(m.ADAPTER_BY_NAME["claude"].find_transcript("s2"), tp)
+
+    def test_backfill_fills_in_models_of_old_entries(self):
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        conf = self.path(".config/hypr/hyprland.conf")
+        tp = self.jsonl(".claude/projects/p/s4.jsonl", claude_rows("Bigger gaps", "p1", 0, [(conf, "gaps = 5", "gaps = 9")]))
+        self.jsonl(".claude/projects/p/s4/subagents/agent-a1.jsonl",
+                   claude_rows("Order", "p1", 1, [], model="claude-haiku-9-1", sidechain=True))
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        self.run_cli("record", "s4", tp)
+        entries = self.stored()
+        entries[0]["agent"] = {"name": "claude", "session": "s4"}   # as migrated from v1.0.x
+        entries[0].pop("subagent_ids", None)
+        self.write(".local/share/omarchy-changes/entries.json", json.dumps(entries))
+        dry = self.cli_json("backfill", "--dry-run")
+        self.assertEqual((dry["entries"], dry["updated"]), (1, 1))
+        self.assertNotIn("model", self.stored()[0]["agent"], "a dry run stores nothing")
+        self.cli_json("backfill")
+        a = self.stored()[0]["agent"]
+        self.assertEqual((a["prompt_id"], a["model"], a["models"], a["subagents"]),
+                         ("p1", "claude-opus-9-1", ["claude-opus-9-1", "claude-haiku-9-1"], 1))
+        self.assertEqual(self.cli_json("backfill")["entries"], 0, "nothing left to fill in")
+
+    def test_entries_from_v1_0_0_keep_working(self):
+        """An anonymized entries.json in the v1.0.0 shape: every kind of entry
+        renders, undo plans work, ids stay, and the first save upgrades it."""
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\nborder = 2\n")
+        sha = self.run_cli("checkpoint", "x").stdout.strip()
+        commit = self.stored()[0]["commits"][0]
+        conf = self.path(".config/hypr/hyprland.conf")
+        sid = "00000000-0000-4000-8000-00000000000a"
+        old = [
+            {"id": "install-0001", "kind": "system", "start": "2026-01-01T09:00:00+01:00", "end": "2026-01-01T09:00:00+01:00",
+             "title": "Omarchy installed", "summary": "", "auto": False, "commits": [], "prompts": [], "commands": [],
+             "ops": [{"time": "2026-01-01T09:00:00+01:00", "path": conf, "kind": "note", "new": "fresh", "label": "Install",
+                      "status": "", "itemKind": "system"}], "notes": {}, "packages": {"added": ["base"], "removed": []}},
+            {"id": f"claude-{sid}@20260102100000", "kind": "agent", "start": "2026-01-02T10:00:00+01:00",
+             "end": "2026-01-02T10:05:00+01:00", "title": "Bigger gaps", "summary": "The gaps grew.", "auto": True,
+             "commits": [commit], "files": {commit: [".config/hypr/hyprland.conf"]},
+             "prompts": [{"time": "2026-01-02T10:00:00+01:00", "text": "Make the gaps bigger"}],
+             "commands": [{"time": "2026-01-02T10:01:00+01:00", "cmd": "hyprctl reload", "why": "reload"}],
+             "ops": [], "notes": {"~/.config/hypr/hyprland.conf": "gaps 5 to 9"}, "session": sid,
+             "transcript": "/nonexistent/" + sid + ".jsonl", "turn": "2026-01-02T10:00:00+01:00", "dirty": False},
+            {"id": f"claude-{sid}@20260102110000", "kind": "agent", "start": "2026-01-02T11:00:00+01:00",
+             "end": "2026-01-02T11:00:00+01:00", "title": "Seeded", "summary": "", "auto": False, "commits": [],
+             "prompts": [], "commands": [], "notes": {}, "session": sid, "transcript": "/nonexistent",
+             "ops": [{"time": "2026-01-02T11:00:00+01:00", "path": conf, "kind": "diff", "old": "a\n", "new": "b\n", "label": None}]},
+            {"id": "manual-0123456789", "kind": "manual", "start": "2026-01-03T10:00:00+01:00",
+             "end": "2026-01-03T10:00:00+01:00", "title": "Changed: hyprland.conf", "summary": "", "auto": True,
+             "commits": [commit], "files": {commit: [".config/hypr/hyprland.conf"]}, "prompts": [], "commands": [],
+             "ops": [], "notes": {}, "dirty": False},
+            {"id": "undo-0123456789-101010", "kind": "manual", "undoes": "manual-0123456789",
+             "start": "2026-01-03T10:10:10+01:00", "end": "2026-01-03T10:10:10+01:00", "title": "Undone: x", "summary": "",
+             "auto": False, "commits": [], "files": {}, "prompts": [], "commands": [], "ops": [], "notes": {}},
+        ]
+        self.write(".local/share/omarchy-changes/entries.json", json.dumps(old))
+        out = self.cli_json("json")
+        self.assertEqual({e["id"] for e in out["entries"]}, {e["id"] for e in old})
+        by = {e["id"]: e for e in out["entries"]}
+        self.assertEqual({i: e["agent"]["name"] for i, e in by.items()},
+                         {"install-0001": "system", f"claude-{sid}@20260102100000": "claude",
+                          f"claude-{sid}@20260102110000": "claude", "manual-0123456789": "human",
+                          "undo-0123456789-101010": "human"})
+        self.assertEqual(by[f"claude-{sid}@20260102100000"]["agent"]["modelLabel"], "")
+        self.assertEqual(out["stats"]["agents"]["claude"]["entries"], 2)
+        for e in old:
+            r = self.run_cli("undo", e["id"], "--dry-run")
+            self.assertIn('"ok": true', r.stdout, (e["id"], r.stdout, r.stderr))
+        self.assertIn("[claude]", self.run_cli("list").stdout)
+        # Reading changed nothing on disk; the next save stores the new shape.
+        self.assertNotIn("schema", self.stored()[0])
+        self.write(".config/hypr/hyprland.conf", "gaps = 1\nborder = 2\n")
+        self.run_cli("checkpoint", "y")
+        stored = self.stored()
+        self.assertTrue(all(e["schema"] == 2 and e["agent"]["name"] for e in stored))
+        self.assertEqual(len(stored), len(old) + 1)
+
+    def test_hook_passes_the_request_id_and_skips_subagent_stops(self):
+        m = load_backend(self.home)
+        self.assertIsNone(m._id("bad id with spaces"))
+        self.cli_json("setup", "--no-timer", "--no-claude-hook")
+        bashrc = self.path(".bashrc")
+        sid = "0a1b2c3d-0000-7000-8000-000000000005"
+        gtp = self.jsonl(f".grok/sessions/%2Ftmp/{sid}/updates.jsonl",
+                         grok_rows(sid, int(time.time()), "Add an alias", bashrc, prompt_id="gp7"))
+        self.write(".bashrc", "alias ll='ls -l'\n")
+        hook = {"hookEventName": "stop", "sessionId": sid, "transcript_path": gtp, "promptId": "gp7",
+                "subagentType": "explore"}
+        self.run_cli("hook", stdin=json.dumps(hook))
+        self.wait_background()
+        self.assertFalse(os.path.exists(self.path(".local/share/omarchy-changes/entries.json")))
+        hook.pop("subagentType")
+        self.run_cli("hook", stdin=json.dumps(hook))
+        self.wait_background()
+        self.assertEqual(self.stored()[0]["agent"]["prompt_id"], "gp7")
+
+    def test_grok_gets_a_hook_of_its_own_only_when_needed(self):
+        self.write(".grok/config.toml", "")
+        self.write(".claude/settings.json", "{}")
+        st = self.cli_json("setup", "--no-timer")
+        self.assertEqual((st["grok"], st["grokHook"]), (True, "claude"))
+        self.assertFalse(os.path.exists(self.path(".grok/hooks/omarchy-changes.json")), "Grok runs Claude Code's hook")
+        self.write(".grok/config.toml", "[compat.claude]\nhooks = false\n")
+        st = self.cli_json("setup", "--no-timer")
+        self.assertEqual(st["grokHook"], "own")
+        hook = json.loads(self.read(".grok/hooks/omarchy-changes.json"))
+        self.assertIn("omarchy-changes hook", hook["hooks"]["Stop"][0]["hooks"][0]["command"])
+        self.write(".grok/config.toml", "")
+        self.assertEqual(self.cli_json("setup", "--no-timer")["grokHook"], "claude")
+        self.assertFalse(os.path.exists(self.path(".grok/hooks/omarchy-changes.json")), "never two hooks per turn")
+        self.write(".grok/config.toml", "[compat.claude]\nhooks = false\n")
+        self.cli_json("setup", "--no-timer")
+        st = self.cli_json("uninstall")
+        self.assertEqual(st["grokHook"], "")
+        self.assertFalse(os.path.exists(self.path(".grok/hooks/omarchy-changes.json")))
 
 
 if __name__ == "__main__":

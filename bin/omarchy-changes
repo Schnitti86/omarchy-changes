@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 """omarchy-changes: a change log for an Omarchy install.
 
-Records what was changed (by Claude Code sessions or by hand), keeps every
-state in a private git repository, and produces the JSON the change log panel
-shows. This file is the whole backend; it lives inside the plugin folder and
-is found by the panel through its own path.
+Records what was changed (by coding agents such as Claude Code and Grok, or by
+hand), keeps every state in a private git repository, and produces the JSON
+the change log panel shows. This file is the whole backend; it lives inside
+the plugin folder and is found by the panel through its own path.
 
-  omarchy-changes setup [options] start recording: repository, timer, and (if
-                                  Claude Code is installed) its Stop hook
+  omarchy-changes setup [options] start recording: repository, timer, and the
+                                  Stop hooks of the agents that are installed
       --no-timer                  do not install the 15-minute timer
       --claude-hook | --no-claude-hook
                                   add the Stop hook (default: only if ~/.claude exists)
+      --no-grok-hook              never add a hook file of its own for Grok
       --summaries on|off          let the summarizer write titles (default: off)
   omarchy-changes status          print what is set up, as JSON
   omarchy-changes uninstall [--purge]  stop recording; --purge also deletes the log
   omarchy-changes checkpoint TITLE     record everything pending as one entry
   omarchy-changes undo ID [--dry-run]  revert an entry's files (only those unchanged since);
                                        /etc files go through one pkexec password prompt
+  omarchy-changes backfill [--dry-run] fill in the model, request id and subagents of
+                                       older agent entries from the agents' own logs
   omarchy-changes list            print the log as plain text
   omarchy-changes json            print the panel's JSON
 
-Used by the timer, the hook and the panel:
+Used by the timer, the hooks and the panel:
   omarchy-changes auto            timer entry point: record manual changes
-  omarchy-changes hook            Stop hook of Claude Code, also run by Grok (reads hook JSON on stdin)
+  omarchy-changes hook            Stop hook of Claude Code and Grok (reads hook JSON on stdin)
   omarchy-changes record ...      what the hook runs in the background
   omarchy-changes summarize ID    write a short title/summary with the summarizer
   omarchy-changes snapshot        commit the tracked files if they changed
@@ -95,6 +98,9 @@ DEFAULT_ETC = ["/etc/systemd/sleep.conf.d", "/etc/systemd/logind.conf.d", "/etc/
 DEFAULT_SETTINGS = [".config/omarchy/language", ".config/omarchy/defaults", ".config/uwsm/env.d",
                     ".config/mimeapps.list"]
 DEFAULT_SUMMARIZER = ["claude", "-p", "--model", "haiku", "--no-session-persistence"]
+# Every entry carries the version of its own shape: entries.json stays a plain
+# list, because the panel reads it directly.
+SCHEMA = 2
 
 
 def load_json(path, default):
@@ -337,7 +343,48 @@ def save_json(path, data):
 
 
 def load_entries():
-    return load_json(ENTRIES, [])
+    """The stored entries, each in the current shape (see migrate_entry)."""
+    entries = load_json(ENTRIES, [])
+    entries = [e for e in entries if isinstance(e, dict) and isinstance(e.get("id"), str)] \
+        if isinstance(entries, list) else []
+    for e in entries:
+        migrate_entry(e)
+    return entries
+
+
+def migrate_entry(e):
+    """Bring an entry written before schema 2 up to date, in place: it gets
+    `schema` and `agent` ({"name": ...}). Entries of Claude Code sessions
+    (ids starting with "claude-") become agent "claude", manual entries
+    "human", the rest "system". Ids stay as they are. Returns True if the
+    entry changed; the change is stored with the next save."""
+    a = e.get("agent")
+    if e.get("schema") == SCHEMA and isinstance(a, dict) and a.get("name"):
+        return False
+    a = dict(a) if isinstance(a, dict) else {}
+    kind = e.get("kind", "agent")
+    if not isinstance(a.get("name"), str) or not a["name"]:
+        prefix = e["id"].split("-", 1)[0]
+        if kind == "manual":
+            a["name"] = "human"
+        elif kind != "agent":
+            a["name"] = "system"
+        elif prefix in ADAPTER_NAMES:
+            a["name"] = prefix
+        elif e.get("session") or "/.claude/" in str(e.get("transcript", "")):
+            a["name"] = "claude"
+        else:
+            a["name"] = "unknown"
+    if e.get("session") and not a.get("session"):
+        a["session"] = e["session"]
+    e["agent"] = a
+    e["schema"] = SCHEMA
+    return True
+
+
+def agent_name(e):
+    a = e.get("agent")
+    return a.get("name", "") if isinstance(a, dict) else ""
 
 
 def save_entries(entries):
@@ -478,7 +525,24 @@ def commit_files(sha):
     return files
 
 
-# ---------------------------------------------------------------- transcripts
+# ---------------------------------------------------------------- agents
+#
+# Every coding agent is an adapter with the same small interface:
+#
+#   detect(payload, env)   does a Stop hook call come from this agent?
+#   homes(env)             where its logs live
+#   active_files(seconds)  [(session, log file, subagent id or None)] written lately
+#   session_files(sid, tp) the log files of one session (its own and its subagents')
+#   read(path, cursor)     events since the cursor, and the new cursor
+#   hook_installed(), install_hook(), remove_hook()
+#
+# Events are plain dicts with "type", "time" (ISO text) and "prompt_id":
+#   prompt  {id, text}             a request the user typed (main log only)
+#   op      {path, kind, old, new} a file edit or write
+#   command {cmd, why}             a shell command that changes things
+#   model   {name}                 the model that answered
+# A cursor is {"line": n, ...}: lines up to n were read; adapters keep their
+# own state (the request being worked on, the model) next to it.
 
 MUTATING = re.compile(
     r"(\bsed\s+-i|\btee\b|(^|[^0-9&])>>?\s*[~/$\"]|\bcp\b|\bmv\b|\brm\b|\bln\s+-s|\bmkdir\b|\bchmod\b|\bchown\b"
@@ -488,6 +552,7 @@ MUTATING = re.compile(
     r"|\brclone\s+config|\bbluetoothctl\s+(pair|trust|connect|remove)|\bnmcli\b.*\b(add|modify|delete)\b|\bgit\s+config"
     r"|\bsuperwhisper\s+\w+\s+set|cat\s+>|python3?\s+(-I\s+)?-\s*<<|\bwrite_text|open\([^)]*['\"]w)")
 READONLY_START = re.compile(r"^\s*(cat|ls|grep|rg|find|head|tail|echo|which|command -v|stat|file|journalctl|hyprctl (monitors|clients|devices|configerrors|getoption)|pacman -Q|omarchy (version|commands|--help))\b")
+ID_RX = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
 def is_user_prompt(c):
@@ -508,77 +573,483 @@ def _text(v):
     return v if isinstance(v, str) else ""
 
 
-def _transcript_line(d, t, prompts, cmds, ops):
-    """Add what one transcript line holds; True if it was an action or prompt.
-    Anything not shaped like a Claude Code line is skipped, not an error."""
-    found = False
-    m = d.get("message")
-    c = m.get("content") if isinstance(m, dict) else None
-    if d.get("type") == "user" and not d.get("isCompactSummary") and not d.get("isMeta") and is_user_prompt(c):
-        prompts.append({"time": iso(t), "text": clean_prompt(c)})
-        return True
-    if d.get("type") != "assistant" or not isinstance(c, list):
+def _id(v):
+    return v if isinstance(v, str) and ID_RX.fullmatch(v) else None
+
+
+def changes_things(cmd):
+    """Whether a shell command is worth recording: it looks like it changes something."""
+    return bool(MUTATING.search(cmd)) and (not READONLY_START.match(cmd.split("\n")[0]) or "\n" in cmd)
+
+
+def recent_files(pattern, seconds):
+    out = []
+    t = dt.datetime.now().timestamp()
+    for p in glob.glob(pattern):
+        try:
+            if t - os.path.getmtime(p) < seconds:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def model_label(name):
+    """A short name for a model id: "claude-opus-5-5" -> "Opus 5.5",
+    "grok-4.7-build" -> "Grok 4.7". Unknown shapes are returned as they are."""
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    s = re.sub(r"\[[^\]]*\]$", "", name.strip())
+    s = re.sub(r"-\d{8}$", "", s)
+    m = re.fullmatch(r"(?:claude-)?([a-z]+)-(\d+(?:[.-]\d+)*)(?:-[a-z]+)*", s)
+    if m:
+        family = {"gpt": "GPT", "glm": "GLM"}.get(m.group(1), m.group(1).capitalize())
+        return family + " " + m.group(2).replace("-", ".")
+    return s[:40]
+
+
+class Adapter:
+    name = ""
+    label = ""
+    main_only_prompts = True
+
+    def detect(self, payload, env):
         return False
-    for b in c:
-        if not isinstance(b, dict) or b.get("type") != "tool_use" or not isinstance(b.get("input"), dict):
-            continue
-        name, inp = b.get("name"), b["input"]
-        if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-            fp = _text(inp.get("file_path"))
-            if not relevant(fp):
+
+    def homes(self, env=None):
+        return []
+
+    def active_files(self, seconds):
+        return []
+
+    def session_files(self, sid, transcript):
+        return [(transcript, None)] if transcript else []
+
+    def read(self, path, cursor, window=None):
+        return [], dict(cursor)
+
+    def hook_installed(self):
+        return False
+
+    def install_hook(self):
+        pass
+
+    def remove_hook(self):
+        pass
+
+
+class Claude(Adapter):
+    """Claude Code: one JSONL transcript per session under
+    <config>/projects/<project>/<session>.jsonl, and one per subagent under
+    <session>/subagents/agent-*.jsonl or <session>/subagents/workflows/*/agent-*.jsonl.
+    User lines carry the id of the request (promptId), assistant lines the
+    model; a subagent's user lines are the main agent's orders, not requests."""
+    name, label = "claude", "Claude"
+    SUB_PATTERNS = ("subagents/agent-*.jsonl", "subagents/workflows/*/agent-*.jsonl")
+
+    def detect(self, payload, env):
+        if "hook_event_name" in payload and "hookEventName" not in payload:
+            return True
+        return not payload.get("hookEventName") and not (env.get("GROK_HOOK_EVENT") or env.get("GROK_SESSION_ID"))
+
+    def homes(self, env=None):
+        env = os.environ if env is None else env
+        out = [os.path.join(HOME, ".claude")]
+        d = env.get("CLAUDE_CONFIG_DIR")
+        if d and os.path.isabs(d):
+            out.insert(0, d.rstrip("/"))
+        return _unique(out)
+
+    def active_files(self, seconds):
+        out = []
+        for h in self.homes():
+            for p in recent_files(os.path.join(h, "projects/*/*.jsonl"), seconds):
+                out.append((os.path.basename(p)[:-6], p, None))
+            for pat in self.SUB_PATTERNS:
+                for p in recent_files(os.path.join(h, "projects/*/*", pat), seconds):
+                    sid = p.split("/subagents/", 1)[0].rsplit("/", 1)[-1]
+                    out.append((sid, p, os.path.basename(p)[:-6]))
+        return out
+
+    def main_file(self, sub_path):
+        return sub_path.split("/subagents/", 1)[0] + ".jsonl"
+
+    def session_files(self, sid, transcript, max_age=6 * 3600):
+        """The main transcript, and the subagent transcripts of the last hours
+        (a request that runs longer is rare; their cursors keep it cheap)."""
+        out = [(transcript, None)] if transcript else []
+        if transcript and transcript.endswith(".jsonl"):
+            base = transcript[:-6]
+            for pat in self.SUB_PATTERNS:
+                for p in sorted(recent_files(os.path.join(glob.escape(base), pat), max_age)):
+                    out.append((p, os.path.basename(p)[:-6]))
+        return out
+
+    def find_transcript(self, sid):
+        for h in self.homes():
+            for p in glob.glob(os.path.join(h, "projects/*", glob.escape(sid) + ".jsonl")):
+                return p
+        return None
+
+    def line_events(self, d, t, state, sub):
+        """The events of one transcript line. `state` holds the request being
+        worked on and the last model; anything not shaped like a Claude Code
+        line is skipped, not an error."""
+        out = []
+        pid = _id(d.get("promptId"))
+        if pid:
+            state["prompt_id"] = pid
+        m = d.get("message")
+        c = m.get("content") if isinstance(m, dict) else None
+        ts = iso(t)
+        if d.get("type") == "user":
+            if not sub and not d.get("isSidechain") and not d.get("isCompactSummary") and not d.get("isMeta") \
+                    and is_user_prompt(c):
+                out.append({"type": "prompt", "time": ts, "id": pid, "prompt_id": pid, "text": clean_prompt(c)})
+            return out
+        if d.get("type") != "assistant" or not isinstance(m, dict):
+            return out
+        pid = state.get("prompt_id")
+        model = m.get("model")
+        if isinstance(model, str) and model and not model.startswith("<") and len(model) < 100:
+            if (model, pid) != (state.get("model"), state.get("model_prompt")):
+                out.append({"type": "model", "time": ts, "prompt_id": pid, "name": model})
+            state["model"], state["model_prompt"] = model, pid
+        for b in c if isinstance(c, list) else []:
+            if not isinstance(b, dict) or b.get("type") != "tool_use" or not isinstance(b.get("input"), dict):
                 continue
-            if name == "Write":
-                ops.append({"time": iso(t), "path": fp, "kind": "write", "new": _text(inp.get("content"))})
-            elif name == "MultiEdit":
-                for e in inp.get("edits") if isinstance(inp.get("edits"), list) else []:
-                    if isinstance(e, dict):
-                        ops.append({"time": iso(t), "path": fp, "kind": "edit",
-                                    "old": _text(e.get("old_string")), "new": _text(e.get("new_string"))})
+            name, inp = b.get("name"), b["input"]
+            if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                fp = _text(inp.get("file_path"))
+                if not relevant(fp):
+                    continue
+                if name == "Write":
+                    out.append({"type": "op", "time": ts, "prompt_id": pid, "path": fp, "kind": "write",
+                                "new": _text(inp.get("content"))})
+                elif name == "MultiEdit":
+                    for e in inp.get("edits") if isinstance(inp.get("edits"), list) else []:
+                        if isinstance(e, dict):
+                            out.append({"type": "op", "time": ts, "prompt_id": pid, "path": fp, "kind": "edit",
+                                        "old": _text(e.get("old_string")), "new": _text(e.get("new_string"))})
+                else:
+                    out.append({"type": "op", "time": ts, "prompt_id": pid, "path": fp, "kind": "edit",
+                                "old": _text(inp.get("old_string")), "new": _text(inp.get("new_string"))})
+            elif name == "Bash":
+                cmd = _text(inp.get("command"))
+                if changes_things(cmd):
+                    out.append({"type": "command", "time": ts, "prompt_id": pid, "cmd": cmd[:4000],
+                                "why": _text(inp.get("description"))[:200]})
+        return out
+
+    def read(self, path, cursor, window=None, sub=None):
+        """Events after cursor["line"]. A line that is not a JSON object, has
+        no readable time or holds unexpected shapes is skipped; nothing in a
+        transcript stops the run. A last line without its newline is still
+        being written: it is left for next time."""
+        state = {k: cursor.get(k) for k in ("prompt_id", "model", "model_prompt")}
+        start = cursor.get("line", 0) if isinstance(cursor.get("line"), int) else 0
+        events, n = [], start
+        try:
+            f = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            return events, dict(cursor)
+        with f:
+            for i, l in enumerate(f, 1):
+                if not l.endswith("\n"):
+                    break
+                n = i
+                if i <= start:
+                    continue
+                try:
+                    d = json.loads(l)
+                    if not isinstance(d, dict) or not d.get("timestamp"):
+                        continue
+                    t = parse_time(d["timestamp"])
+                    if window and not (window[0] <= t <= window[1]):
+                        continue
+                    events += self.line_events(d, t, state, sub)
+                except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+                    continue
+        new = {"line": n}
+        new.update({k: v for k, v in state.items() if v})
+        return events, new
+
+    def hook_installed(self):
+        return hook_installed()
+
+    def install_hook(self):
+        set_hook(True)
+
+    def remove_hook(self):
+        set_hook(False)
+
+
+class Grok(Adapter):
+    """Grok: one update stream per session, <GROK_HOME>/sessions/<dir>/<session>/updates.jsonl.
+    Times are Unix seconds; requests are user_message_chunk updates (the
+    model in their _meta), edits and commands tool_call_update updates with
+    kind "edit" or "execute" whose outcome comes in a later update. The id of
+    a request is in the _meta of its tool calls, and in the Stop hook's data:
+    its turn_completed line is written only after the hook ran."""
+    name, label = "grok", "Grok"
+    PENDING_MAX = 900   # a tool call still running after this long is taken as done
+
+    def detect(self, payload, env):
+        if "hookEventName" in payload:
+            return True
+        return "hook_event_name" not in payload and bool(env.get("GROK_HOOK_EVENT") or env.get("GROK_SESSION_ID"))
+
+    def homes(self, env=None):
+        return [grok_home(env)]
+
+    def active_files(self, seconds):
+        out = []
+        for h in self.homes():
+            for p in recent_files(os.path.join(h, "sessions/*/*/updates.jsonl"), seconds):
+                out.append((os.path.basename(os.path.dirname(p)), p, None))
+        return out
+
+    def find_transcript(self, sid):
+        for h in self.homes():
+            for p in glob.glob(os.path.join(h, "sessions/*", glob.escape(sid), "updates.jsonl")):
+                return p
+        return None
+
+    def tool_events(self, u, ts, pid):
+        kind = u.get("kind")
+        ri = u.get("rawInput") if isinstance(u.get("rawInput"), dict) else {}
+        out = []
+        if kind == "edit":
+            fp = _text(ri.get("file_path") or ri.get("path"))
+            if "old_string" in ri or "new_string" in ri:
+                out.append({"path": fp, "kind": "edit", "old": _text(ri.get("old_string")), "new": _text(ri.get("new_string"))})
+            elif "content" in ri:
+                out.append({"path": fp, "kind": "write", "new": _text(ri.get("content"))})
             else:
-                ops.append({"time": iso(t), "path": fp, "kind": "edit",
-                            "old": _text(inp.get("old_string")), "new": _text(inp.get("new_string"))})
-            found = True
-        elif name == "Bash":
-            cmd = _text(inp.get("command"))
-            if MUTATING.search(cmd) and not READONLY_START.match(cmd.split("\n")[0]) or MUTATING.search(cmd) and "\n" in cmd:
-                cmds.append({"time": iso(t), "cmd": cmd[:4000], "why": _text(inp.get("description"))[:200]})
-                found = True
-    return found
+                for c in u.get("content") if isinstance(u.get("content"), list) else []:
+                    if isinstance(c, dict) and c.get("type") == "diff":
+                        out.append({"path": _text(c.get("path")), "kind": "edit",
+                                    "old": _text(c.get("oldText")), "new": _text(c.get("newText"))})
+            out = [dict(o, type="op", time=ts, prompt_id=pid) for o in out if relevant(o["path"])]
+        elif kind == "execute":
+            cmd = _text(ri.get("command"))
+            why = ""
+            for c in u.get("content") if isinstance(u.get("content"), list) else []:
+                inner = c.get("content") if isinstance(c, dict) else None
+                if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+                    why = inner["text"]
+                    break
+            if changes_things(cmd):
+                out.append({"type": "command", "time": ts, "prompt_id": pid, "cmd": cmd[:4000], "why": why[:200]})
+        return out
+
+    def read(self, path, cursor, window=None, sub=None):
+        """Events after cursor["line"]. A tool call whose outcome is not in
+        the file yet holds the cursor before it, so that a failed one is
+        never recorded; unknown updates are skipped."""
+        start = cursor.get("line", 0) if isinstance(cursor.get("line"), int) else 0
+        pid, model = _id(cursor.get("prompt_id")), cursor.get("model")
+        events, at = [], []          # events and the line each came from
+        calls = {}                   # toolCallId -> (line, time, [events])
+        last_prompt, prompt_index = None, None
+        n = start
+        try:
+            f = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            return [], dict(cursor)
+        with f:
+            for i, l in enumerate(f, 1):
+                if not l.endswith("\n"):
+                    break
+                n = i
+                if i <= start:
+                    continue
+                try:
+                    d = json.loads(l)
+                    params = d.get("params") if isinstance(d, dict) else None
+                    u = params.get("update") if isinstance(params, dict) else None
+                    if not isinstance(u, dict):
+                        continue
+                    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                    t = parse_time(d.get("timestamp"))
+                    if window and not (window[0] <= t <= window[1]):
+                        continue
+                    ts = iso(t)
+                    su = u.get("sessionUpdate")
+                    seen = _id(meta.get("promptId"))
+                    if not seen and su in ("turn_completed", "hook_execution") and u.get("event_name", "stop") == "stop":
+                        seen = _id(u.get("prompt_id"))
+                    if seen:
+                        if last_prompt is not None and not last_prompt.get("id"):
+                            last_prompt["id"] = last_prompt["prompt_id"] = seen
+                        pid = seen
+                    if su == "user_message_chunk":
+                        um = u.get("_meta") if isinstance(u.get("_meta"), dict) else {}
+                        if um.get("syntheticPrompt") or um.get("hideFromScrollback"):
+                            continue
+                        c = u.get("content")
+                        text = c.get("text") if isinstance(c, dict) else None
+                        idx = um.get("promptIndex")
+                        if last_prompt is not None and idx is not None and idx == prompt_index and isinstance(text, str):
+                            last_prompt["text"] = clean_prompt(last_prompt["text"] + text)
+                        elif is_user_prompt(text):
+                            pid = None
+                            last_prompt = {"type": "prompt", "time": ts, "id": None, "prompt_id": None, "text": clean_prompt(text)}
+                            prompt_index = idx
+                            events.append(last_prompt)
+                            at.append(i)
+                        mid = um.get("modelId")
+                        if isinstance(mid, str) and mid and len(mid) < 100:
+                            events.append({"type": "model", "time": ts, "prompt_id": None, "name": mid, "_prompt": last_prompt})
+                            at.append(i)
+                            model = mid
+                    elif su == "tool_call_update":
+                        cid = u.get("toolCallId")
+                        if u.get("kind") in ("edit", "execute"):
+                            evs = self.tool_events(u, ts, pid)
+                            events += evs
+                            at += [i] * len(evs)
+                            if isinstance(cid, str):
+                                calls[cid] = (i, t, evs)
+                        status = u.get("status")
+                        if isinstance(cid, str) and cid in calls and status in ("completed", "failed"):
+                            if status == "failed":
+                                for ev in calls[cid][2]:
+                                    ev["_drop"] = True
+                            calls[cid] = None
+                except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
+                    continue
+        now_t = now()
+        open_calls = [c[0] for c in calls.values() if c and (now_t - c[1]).total_seconds() < self.PENDING_MAX]
+        if open_calls:
+            n = min(open_calls) - 1
+        kept = []
+        for ev, line_no in zip(events, at):
+            if line_no > n or ev.get("_drop"):
+                continue
+            p = ev.pop("_prompt", None)
+            if ev["type"] == "model" and p is not None:
+                ev["prompt_id"] = p.get("id")
+            kept.append(ev)
+        if open_calls:
+            ids = [ev["prompt_id"] for ev in kept if ev.get("prompt_id")]
+            pid = ids[-1] if ids else _id(cursor.get("prompt_id"))
+            models = [ev["name"] for ev in kept if ev["type"] == "model"]
+            model = models[-1] if models else cursor.get("model")
+        new = {"line": n}
+        if pid:
+            new["prompt_id"] = pid
+        if model:
+            new["model"] = model
+        return kept, new
+
+    def config_hooks_off(self):
+        """Whether Grok was told not to run the hooks in Claude Code's settings
+        ([compat.claude] hooks = false, or GROK_CLAUDE_HOOKS_ENABLED=0)."""
+        v = os.environ.get("GROK_CLAUDE_HOOKS_ENABLED", "").strip().lower()
+        if v in ("0", "false", "no", "off"):
+            return True
+        if v in ("1", "true", "yes", "on"):
+            return False
+        try:
+            import tomllib
+            with open(os.path.join(grok_home(), "config.toml"), "rb") as f:
+                cfg = tomllib.load(f)
+        except Exception:
+            return False
+        c = cfg.get("compat", {}).get("claude", {}) if isinstance(cfg.get("compat"), dict) else {}
+        return isinstance(c, dict) and c.get("hooks") is False
+
+    def installed(self):
+        return os.path.isdir(grok_home())
+
+    def hook_file(self):
+        return os.path.join(grok_home(), "hooks", "omarchy-changes.json")
+
+    def hook_installed(self):
+        try:
+            with open(self.hook_file()) as f:
+                return HOOK_MARK in f.read()
+        except OSError:
+            return False
+
+    def needs_own_hook(self):
+        """Grok runs the hook in Claude Code's settings too: a file of its own
+        only when that one is missing or Grok was told to ignore it."""
+        return self.installed() and (not hook_installed() or self.config_hooks_off())
+
+    def install_hook(self):
+        os.makedirs(os.path.dirname(self.hook_file()), exist_ok=True)
+        data = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": shlex.quote(SELF) + " hook", "timeout": 10}]}]}}
+        atomic_write(self.hook_file(), json.dumps(data, indent=2) + "\n")
+
+    def remove_hook(self):
+        if self.hook_installed():
+            try:
+                os.remove(self.hook_file())
+            except OSError:
+                pass
+
+    def hook_route(self):
+        """How Grok's turns reach the log: "own" (its hook file), "claude"
+        (the hook in Claude Code's settings), "" (not at all, or no Grok)."""
+        if not self.installed():
+            return ""
+        if self.hook_installed():
+            return "own"
+        return "claude" if hook_installed() and not self.config_hooks_off() else ""
+
+
+def grok_home(env=None):
+    env = os.environ if env is None else env
+    return env.get("GROK_HOME") or os.path.join(HOME, ".grok")
+
+
+ADAPTERS = [Grok(), Claude()]
+ADAPTER_BY_NAME = {a.name: a for a in ADAPTERS}
+ADAPTER_NAMES = set(ADAPTER_BY_NAME)
+AGENT_LABELS = {"claude": "Claude", "grok": "Grok", "pi": "pi", "codex": "Codex", "gemini": "Gemini",
+                "opencode": "OpenCode", "hermes": "Hermes"}
+
+
+def agent_label(name):
+    return AGENT_LABELS.get(name) or (name[:1].upper() + name[1:] if name else "")
 
 
 def read_transcript(path, start_line=0, window=None):
-    """Return (prompts, commands, ops, last_line, first_ts, last_ts).
+    """A Claude Code transcript as (prompts, commands, ops, last_line, first_ts, last_ts)."""
+    events, cur = ADAPTER_BY_NAME["claude"].read(path, {"line": start_line}, window)
+    prompts, cmds, ops = split_events(events)
+    times = [parse_time(ev["time"]) for ev in events if ev["type"] != "model"]
+    return prompts, cmds, ops, cur["line"], (times[0] if times else None), (times[-1] if times else None)
 
-    A line that is not a JSON object, has no readable time or holds
-    unexpected shapes is skipped; nothing in a transcript stops the run. A last
-    line without its newline is still being written: it is left for next time."""
+
+def split_events(events):
+    """Prompts, commands and ops in the shape stored in an entry."""
     prompts, cmds, ops = [], [], []
-    first = last = None
-    n = 0
-    try:
-        f = open(path, encoding="utf-8", errors="replace")
-    except OSError:
-        return prompts, cmds, ops, start_line, None, None
-    with f:
-        for i, l in enumerate(f, 1):
-            if not l.endswith("\n"):
-                break
-            n = i
-            if i <= start_line:
-                continue
-            try:
-                d = json.loads(l)
-                if not isinstance(d, dict) or not d.get("timestamp"):
-                    continue
-                t = parse_time(d["timestamp"])
-                if window and not (window[0] <= t <= window[1]):
-                    continue
-                if _transcript_line(d, t, prompts, cmds, ops):
-                    first = first or t
-                    last = t
-            except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
-                continue
-    return prompts, cmds, ops, n, first, last
+    for ev in events:
+        if ev["type"] == "prompt":
+            p = {"time": ev["time"], "text": ev["text"]}
+            if ev.get("id"):
+                p["id"] = ev["id"]
+            prompts.append(p)
+        elif ev["type"] == "command":
+            cmds.append({"time": ev["time"], "cmd": ev["cmd"], "why": ev.get("why", "")})
+        elif ev["type"] == "op":
+            ops.append({k: ev[k] for k in ("time", "path", "kind", "old", "new") if k in ev})
+    return prompts, cmds, ops
+
+
+def hook_agent(data):
+    """Which agent sent a Stop hook. Grok runs the hooks in Claude Code's
+    settings too; its payload has the camelCase key hookEventName next to
+    Claude's snake_case keys. The environment only decides when the payload
+    says nothing, since GROK_* variables can leak into a Claude Code process
+    started from a Grok shell."""
+    for a in ADAPTERS:
+        if a.detect(data, os.environ):
+            return a.name
+    return "claude"
 
 
 # ---------------------------------------------------------------- entries
@@ -603,13 +1074,6 @@ IMPLIED = [
 ]
 
 
-def session_activity(transcript, start):
-    """What a transcript did since `start`: (prompts, cmds, ops, last_line, first_t, last_t, text)."""
-    prompts, cmds, ops, last, first_t, last_t = read_transcript(transcript, start)
-    text = "\n".join([o["path"] for o in ops] + [c["cmd"] for c in cmds])
-    return prompts, cmds, ops, last, first_t, last_t, text
-
-
 def claims(text, f):
     """How strongly a session's actions claim tracked file f: 2 named, 1 implied, 0 not."""
     if not text:
@@ -632,32 +1096,108 @@ def claims(text, f):
 
 
 TURNS = os.path.join(DATA, "turns.json")
+OFFSETS = os.path.join(DATA, "offsets.json")
+
+
+def skey(agent, sid):
+    """The key of a session in offsets.json and turns.json: the bare id for
+    Claude Code (as before schema 2), "<agent>:<id>" for the others."""
+    return sid if agent == "claude" else f"{agent}:{sid}"
+
+
+def current_turn(key, prompts, turns):
+    """(time, request id) of the request a session is working on: its latest
+    prompt in the new part of the log, else the one it was on last time."""
+    latest = max(prompts, key=lambda p: time_key(p["time"]), default=None)
+    known = turns.get(key) if isinstance(turns.get(key), str) else None
+    if latest and (not known or time_key(latest["time"]) >= time_key(known)):
+        return latest["time"], latest.get("id")
+    return known, _id(turns.get("prompt:" + key)) if known else None
 
 
 def turn_of(sid, prompts, turns):
-    """The request a session is working on: its latest prompt in the new part
-    of the transcript, else the one it was on last time."""
-    latest = max((p["time"] for p in prompts), key=time_key, default=None)
-    known = turns.get(sid)
-    return max((t for t in (latest, known) if t), key=time_key) if (latest or known) else None
+    return current_turn(sid, prompts, turns)[0]
 
 
-def turn_entry(entries, sid, turn, tp, t):
+def find_turn_entry(entries, agent, sid, turn, prompt_id):
+    """The entry for one request of one session: by request id, else by the
+    time of the request (entries from before schema 2 have no request id)."""
+    if prompt_id:
+        for e in entries:
+            if e.get("session") == sid and agent_name(e) == agent and e["agent"].get("prompt_id") == prompt_id:
+                return e
+    if turn:
+        for e in entries:
+            if e.get("session") == sid and e.get("turn") == turn and agent_name(e) == agent:
+                if prompt_id and e["agent"].get("prompt_id"):
+                    continue   # a different request in the same second
+                if prompt_id:
+                    e["agent"]["prompt_id"] = prompt_id
+                return e
+    return None
+
+
+def turn_entry(entries, agent, sid, turn, prompt_id, tp, t):
     """The entry for one request of one session, created on first use."""
-    for e in entries:
-        if e.get("session") == sid and e.get("turn") == turn and turn:
-            return e
+    e = find_turn_entry(entries, agent, sid, turn, prompt_id)
+    if e:
+        return e
     key = re.sub(r"[^0-9]", "", (turn or iso(t)))[:14]
-    return new_entry(entries, f"claude-{sid}@{key}", "agent", parse_time(turn) if turn else t,
+    eid = f"{agent}-{sid}@{key}"
+    n = 2
+    while find_entry(entries, eid):
+        eid = f"{agent}-{sid}@{key}-{n}"
+        n += 1
+    a = {"name": agent, "session": sid}
+    if prompt_id:
+        a["prompt_id"] = prompt_id
+    return new_entry(entries, eid, "agent", parse_time(turn) if turn else t, agent=a,
                      session=sid, transcript=tp, turn=turn)
 
 
-def new_entry(entries, eid, kind, t, **extra):
-    e = {"id": eid, "kind": kind, "start": iso(t), "end": iso(t), "title": "", "summary": "", "auto": True,
+def new_entry(entries, eid, kind, t, agent=None, **extra):
+    e = {"id": eid, "schema": SCHEMA, "kind": kind,
+         "agent": agent or {"name": "human" if kind == "manual" else "system" if kind == "system" else "unknown"},
+         "start": iso(t), "end": iso(t), "title": "", "summary": "", "auto": True,
          "commits": [], "files": {}, "prompts": [], "commands": [], "ops": [], "notes": {}}
     e.update(extra)
     entries.append(e)
     return e
+
+
+def note_agent(e, events):
+    """Add the models and subagents seen in a request's events to its entry."""
+    a = e.setdefault("agent", {})
+    models = list(a.get("models") or ([a["model"]] if a.get("model") else []))
+    main = [ev["name"] for ev in events if ev["type"] == "model" and not ev.get("sub")]
+    for ev in events:
+        if ev["type"] == "model" and ev["name"] not in models:
+            models.append(ev["name"])
+    if main:
+        a["model"] = main[-1]
+    elif models and not a.get("model"):
+        a["model"] = models[0]
+    if len(models) > 1:
+        a["models"] = models[:12]
+    subs = list(e.get("subagent_ids") or [])
+    for ev in events:
+        if ev.get("sub") and ev["sub"] not in subs:
+            subs.append(ev["sub"])
+    if subs:
+        e["subagent_ids"] = subs[-200:]
+        a["subagents"] = len(subs)
+
+
+def remember_prompt(e, key, turns):
+    """Give an entry the text of its request when the request was read by an
+    earlier Stop that changed nothing (turns.json keeps the latest one)."""
+    text = turns.get("text:" + key)
+    if e.get("prompts") or not isinstance(text, str) or not text or turns.get(key) != e.get("turn"):
+        return
+    p = {"time": e["turn"], "text": text[:600]}
+    if e["agent"].get("prompt_id"):
+        p["id"] = e["agent"]["prompt_id"]
+    e["prompts"] = [p]
 
 
 def manual_title(files):
@@ -667,39 +1207,166 @@ def manual_title(files):
     return tr("manualTitle", ", ".join(names[:3]) + (" …" if len(names) > 3 else ""))
 
 
-def commit_and_attribute(message, session=None, transcript=None):
+def get_cursor(offsets, agent, sid, path, main):
+    """Where to go on reading one log file: per file since schema 2; a
+    Claude Code transcript may still have its cursor under the session id."""
+    c = offsets.get("file:" + path)
+    if isinstance(c, dict) and isinstance(c.get("line"), int):
+        return dict(c)
+    old = offsets.get(skey(agent, sid)) if main else None
+    return {"line": old} if isinstance(old, int) else {"line": 0}
+
+
+class Activity:
+    """What one agent session did since its cursors: the events of its own
+    log and of its subagents' logs, and the request it is working on."""
+
+    def __init__(self, adapter, sid, transcript):
+        self.adapter, self.sid, self.transcript = adapter, sid, transcript
+        self.key = skey(adapter.name, sid)
+        self.events, self.cursors = [], {}
+        self.fresh = set()           # files read for the first time
+        self.turn = self.turn_id = None
+
+    def read(self, path, sub, offsets):
+        cur = get_cursor(offsets, self.adapter.name, self.sid, path, sub is None)
+        if not cur["line"]:
+            self.fresh.add(sub or "")
+        evs, new = self.adapter.read(path, cur, sub=sub)
+        for ev in evs:
+            ev["sub"] = sub
+        self.events += evs
+        self.cursors[path] = new
+
+    @property
+    def prompts(self):
+        return [ev for ev in self.events if ev["type"] == "prompt" and not ev.get("sub")]
+
+    @property
+    def changes(self):
+        return any(ev["type"] in ("op", "command") for ev in self.events)
+
+    @property
+    def text(self):
+        return "\n".join([ev["path"] for ev in self.events if ev["type"] == "op"] +
+                         [ev["cmd"] for ev in self.events if ev["type"] == "command"])
+
+    def times(self):
+        ts = sorted((parse_time(ev["time"]) for ev in self.events if ev["type"] != "model"), key=lambda x: x.timestamp())
+        return (ts[0], ts[-1]) if ts else (None, None)
+
+    def settle_turn(self, turns, hook_prompt=None):
+        self.turn, self.turn_id = current_turn(self.key, self.prompts, turns)
+        if hook_prompt and self.prompts:
+            latest = max(self.prompts, key=lambda p: time_key(p["time"]))
+            if latest["time"] == self.turn:
+                latest["id"] = latest["prompt_id"] = hook_prompt
+                self.turn_id = hook_prompt
+        elif hook_prompt and not self.turn_id and self.turn:
+            self.turn_id = hook_prompt
+        if not self.turn_id and self.turn:
+            # A request read before schema 2 has no id yet: take the one its
+            # later lines carry, if they agree.
+            since = time_key(self.turn)
+            ids = {ev.get("prompt_id") for ev in self.events if time_key(ev["time"]) >= since and ev["type"] != "prompt"}
+            ids.discard(None)
+            if len(ids) == 1:
+                self.turn_id = ids.pop()
+            elif not ids and not self.prompts:
+                self.turn_id = _id((self.cursors.get(self.transcript) or {}).get("prompt_id"))
+
+    def split(self, entries):
+        """The events of the current request, and those of earlier requests
+        that already have an entry ({entry: events}); the rest is dropped."""
+        since = time_key(self.turn) if self.turn else float("-inf")
+        mine, other = [], {}
+        for ev in self.events:
+            pid = ev.get("prompt_id")
+            if self.turn_id and pid == self.turn_id:
+                mine.append(ev)
+                continue
+            if self.turn_id and pid:
+                e = find_turn_entry(entries, self.adapter.name, self.sid, None, pid)
+                if e is not None:
+                    # A file read for the first time may hold a whole past:
+                    # earlier requests keep what they had then.
+                    if (ev.get("sub") or "") not in self.fresh:
+                        other.setdefault(e["id"], []).append(ev)
+                    continue
+            if time_key(ev["time"]) >= since:
+                mine.append(ev)
+        return mine, other
+
+
+def activities(trigger, offsets):
+    """{session key: Activity} for the session that triggered the recording
+    (`trigger` = (adapter, sid, transcript)) and every other agent session
+    with changes in the last 30 minutes."""
+    acts = {}
+    if trigger:
+        ad, sid, tp = trigger
+        a = Activity(ad, sid, tp)
+        for path, sub in ad.session_files(sid, tp):
+            a.read(path, sub, offsets)
+        acts[a.key] = a
+    for ad in ADAPTERS:
+        by = {}
+        for sid, path, sub in ad.active_files(1800):
+            by.setdefault(sid, []).append((path, sub))
+        for sid, files in by.items():
+            if skey(ad.name, sid) in acts:
+                continue
+            main = [p for p, s in files if s is None]
+            tp = main[0] if main else (ad.main_file(files[0][0]) if hasattr(ad, "main_file") else None)
+            a = Activity(ad, sid, tp)
+            for path, sub in files:
+                a.read(path, sub, offsets)
+            if a.changes:
+                acts[a.key] = a
+    return acts
+
+
+def add_events(e, events, tracked_now):
+    """Store a request's prompts, commands and untracked-file ops in its entry."""
+    prompts, cmds, ops = split_events(events)
+    known = {p["time"] for p in e.get("prompts", [])}
+    e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
+    e["ops"] = e.get("ops", []) + [o for o in ops if os.path.relpath(o["path"], HOME) not in tracked_now]
+    e["commands"] = e.get("commands", []) + cmds
+    note_agent(e, events)
+    return bool(ops or cmds)
+
+
+def commit_and_attribute(message, session=None, transcript=None, agent="claude", hook_prompt=None):
     """Snapshot, then give every changed file to the session that changed it.
 
     The session that triggered the snapshot wins files it names; files another
-    Claude session (active in the last 30 minutes) names go to that one; what
-    nobody names goes to `session` only if it was the only one making changes,
-    else to an entry of its own ("Von Hand"). Must be called with the lock
-    held. Returns (entry ids to summarize, the session's own activity)."""
+    agent session (active in the last 30 minutes, of any agent) names go to
+    that one; what nobody names goes to `session` only if it was the only one
+    making changes, else to an entry of its own ("by hand"). Must be called
+    with the lock held. Returns the ids of the entries to summarize."""
     entries = load_entries()
-    offsets = load_json(os.path.join(DATA, "offsets.json"), {})
+    offsets = load_json(OFFSETS, {})
     turns = load_json(TURNS, {})
-    acts = {}
-    if session:
-        acts[session] = (transcript,) + session_activity(transcript, offsets.get(session, 0))
-    for tp in recent_files(os.path.join(HOME, ".claude/projects/*/*.jsonl"), 1800):
-        sid = os.path.basename(tp)[:-6]
-        if sid in acts:
-            continue
-        a = session_activity(tp, offsets.get(sid, 0))
-        if a[1] or a[2]:
-            acts[sid] = (tp,) + a
+    offsets = offsets if isinstance(offsets, dict) else {}
+    turns = turns if isinstance(turns, dict) else {}
+    adapter = ADAPTER_BY_NAME.get(agent) if session else None
+    acts = activities((adapter, session, transcript) if adapter else None, offsets)
+    me = skey(agent, session) if adapter else None
+    for k, a in acts.items():
+        a.settle_turn(turns, hook_prompt if k == me else None)
     sha = snapshot(message)
     touched = []
     if sha:
         owners = {}
         for f in commit_files(sha):
             best, score = None, 0
-            for sid, a in acts.items():
-                sc = claims(a[7], f) + (0.5 if sid == session else 0)
+            for k, a in acts.items():
+                sc = claims(a.text, f) + (0.5 if k == me else 0)
                 if sc >= 1 and sc > score:
-                    best, score = sid, sc
-            if best is None and session and len([s for s, a in acts.items() if a[2] or a[3]]) == 1 and (acts[session][2] or acts[session][3]):
-                best = session
+                    best, score = k, sc
+            if best is None and me and [k for k, a in acts.items() if a.changes] == [me]:
+                best = me
             owners.setdefault(best, []).append(f)
         t = now()
         for owner, files in owners.items():
@@ -707,92 +1374,82 @@ def commit_and_attribute(message, session=None, transcript=None):
                 e = new_entry(entries, "manual-" + sha[:10], "manual", t, dirty=True)
                 e["title"] = manual_title(files)
             else:
-                e = turn_entry(entries, owner, turn_of(owner, acts[owner][1], turns), acts[owner][0], t)
+                a = acts[owner]
+                e = turn_entry(entries, a.adapter.name, a.sid, a.turn, a.turn_id, a.transcript, t)
                 e["end"] = iso(max(t, parse_time(e.get("end") or e["start"])))
                 e["dirty"] = True
+                remember_prompt(e, owner, turns)
+                mine = a.split(entries)[0]
+                note_agent(e, mine)
+                if owner != me:
+                    # Its own Stop adds the rest later; the request is
+                    # wanted now, for the title.
+                    known = {p["time"] for p in e.get("prompts", [])}
+                    e["prompts"] = e.get("prompts", []) + [
+                        p for p in split_events([ev for ev in mine if ev["type"] == "prompt"])[0] if p["time"] not in known]
             e["commits"].append(sha)
             e.setdefault("files", {})[sha] = files
             touched.append(e["id"])
-    if session:
-        tp, prompts, cmds, ops, last_line, first_t, last_t, _ = acts[session]
-        offsets[session] = last_line
-        turn = turn_of(session, prompts, turns)
-        if turn:
-            turns[session] = turn
-        # Only this request's prompt belongs to its entry; earlier prompts in
-        # the same stretch were turns that changed nothing.
-        if turn:
-            since = time_key(turn)
-            prompts = [p for p in prompts if time_key(p["time"]) >= since]
-            cmds = [c for c in cmds if time_key(c["time"]) >= since]
-            ops = [o for o in ops if time_key(o["time"]) >= since]
-        e = None
-        for x in entries:
-            if x.get("session") == session and x.get("turn") == turn and turn:
-                e = x
-        if e is None and (ops or cmds):
-            e = turn_entry(entries, session, turn, tp, first_t or now())
+    if me:
+        a = acts[me]
+        for path, cur in a.cursors.items():
+            offsets["file:" + path] = cur
+            if path == transcript and agent == "claude":
+                offsets[session] = cur["line"]   # read by versions before schema 2
+        for k in [k for k in offsets if k.startswith("file:") and not os.path.exists(k[5:])]:
+            del offsets[k]
+        if a.turn:
+            if turns.get(me) != a.turn:
+                turns.pop("prompt:" + me, None)
+                turns.pop("text:" + me, None)
+            turns[me] = a.turn
+            if a.turn_id:
+                turns["prompt:" + me] = a.turn_id
+            latest = [p for p in a.prompts if p["time"] == a.turn]
+            if latest:
+                turns["text:" + me] = latest[-1]["text"]
+        mine, other = a.split(entries)
+        tracked_now = None
+        e = find_turn_entry(entries, agent, session, a.turn, a.turn_id) if a.turn else None
+        if e is None and any(ev["type"] in ("op", "command") for ev in mine):
+            first_t = min((parse_time(ev["time"]) for ev in mine), key=lambda x: x.timestamp())
+            e = turn_entry(entries, agent, session, a.turn, a.turn_id, transcript, first_t)
         if e is not None:
-            known = {p["time"] for p in e.get("prompts", [])}
-            e["prompts"] = (e.get("prompts", []) + [p for p in prompts if p["time"] not in known])[-40:]
-            if first_t and parse_time(e["start"]) > first_t:
-                e["start"] = iso(first_t)
-            if ops or cmds:
+            remember_prompt(e, me, turns)
+        work = ([(e, mine)] if e is not None else []) + [(find_entry(entries, i), evs) for i, evs in other.items()]
+        for x, evs in work:
+            if tracked_now is None:
                 tracked_now = set(git("ls-files", check=False).splitlines())
-                e["ops"] += [o for o in ops if os.path.relpath(o["path"], HOME) not in tracked_now]
-                e["commands"] += cmds
-                e["end"] = iso(max(last_t or now(), parse_time(e.get("end") or e["start"])))
-                e["dirty"] = True
-                if e["id"] not in touched:
-                    touched.append(e["id"])
-        save_json(os.path.join(DATA, "offsets.json"), offsets)
+            starts = [parse_time(ev["time"]) for ev in evs if ev["type"] != "model"]
+            if x is e and starts and parse_time(x["start"]) > min(starts, key=lambda y: y.timestamp()):
+                x["start"] = iso(min(starts, key=lambda y: y.timestamp()))
+            if add_events(x, evs, tracked_now):
+                last_t = max(starts, key=lambda y: y.timestamp()) if starts else now()
+                x["end"] = iso(max(last_t, parse_time(x.get("end") or x["start"]), key=lambda y: y.timestamp()))
+                x["dirty"] = True
+                if x["id"] not in touched:
+                    touched.append(x["id"])
+        save_json(OFFSETS, offsets)
         save_json(TURNS, turns)
     save_entries(entries)
     return touched
 
 
-def grok_home():
-    return os.environ.get("GROK_HOME") or os.path.join(HOME, ".grok")
-
-
-def hook_agent(data):
-    """Which agent sent a Stop hook. Grok runs the hooks in Claude Code's
-    settings too; its payload has the camelCase key hookEventName next to
-    Claude's snake_case keys. The environment only decides when the payload
-    says nothing, since GROK_* variables can leak into a Claude Code process
-    started from a Grok shell."""
-    if "hookEventName" in data:
-        return "grok"
-    if "hook_event_name" in data:
-        return "claude"
-    return "grok" if os.environ.get("GROK_HOOK_EVENT") or os.environ.get("GROK_SESSION_ID") else "claude"
-
-
-def record(session, transcript, agent="claude"):
+def record(session, transcript, agent="claude", hook_prompt=None):
     with Lock():
-        if agent != "claude":
-            # Grok has no transcript reader yet: record its changes right away
-            # as "by hand" so that no Claude Code session picks them up later.
+        ad = ADAPTER_BY_NAME.get(agent)
+        if ad is None:
+            # An agent without an adapter: record its changes right away as
+            # "by hand", so that no other session picks them up later.
             return commit_and_attribute(f"{agent.capitalize()} session {session}".strip())
-        return commit_and_attribute(f"Claude session {session}", session, transcript)
-
-
-def recent_files(pattern, seconds):
-    out = []
-    t = dt.datetime.now().timestamp()
-    for p in glob.glob(pattern):
-        try:
-            if t - os.path.getmtime(p) < seconds:
-                out.append(p)
-        except OSError:
-            pass
-    return out
+        if not transcript or not os.path.isfile(transcript):
+            transcript = ad.find_transcript(session) if hasattr(ad, "find_transcript") else None
+        return commit_and_attribute(f"{ad.label} session {session}", session, transcript, agent, hook_prompt)
 
 
 def agent_busy(seconds=600):
-    """Transcripts of Claude Code or Grok sessions written to in the last ten minutes."""
-    return recent_files(os.path.join(HOME, ".claude/projects/*/*.jsonl"), seconds) + \
-        recent_files(os.path.join(grok_home(), "sessions/*/*/updates.jsonl"), seconds)
+    """Logs of agent sessions written to in the last ten minutes."""
+    return [p for a in ADAPTERS for _, p, _ in a.active_files(seconds)]
 
 
 def auto():
@@ -803,6 +1460,56 @@ def auto():
         touched = commit_and_attribute("Manual changes")
     for eid in touched:
         summarize(eid)
+
+
+# ---------------------------------------------------------------- backfill
+
+def backfill(dry=False):
+    """Fill in agent.model(s), agent.prompt_id and agent.subagents of Claude
+    Code entries recorded before schema 2, from the transcripts that still
+    exist. Returns counts as a dict."""
+    out = {"entries": 0, "updated": 0, "no_transcript": 0, "dry_run": dry}
+    ad = ADAPTER_BY_NAME["claude"]
+    with Lock():
+        entries = load_entries()
+        by_session = {}
+        for e in entries:
+            a = e["agent"]
+            if a.get("name") == "claude" and e.get("session") and e.get("kind") == "agent" and not a.get("model"):
+                by_session.setdefault(e["session"], []).append(e)
+        for sid, es in by_session.items():
+            out["entries"] += len(es)
+            tp = es[0].get("transcript")
+            if not (isinstance(tp, str) and os.path.isfile(tp)):
+                tp = ad.find_transcript(sid)
+            if not tp:
+                out["no_transcript"] += len(es)
+                continue
+            events = []
+            for path, sub in ad.session_files(sid, tp, max_age=10 ** 10):
+                evs, _ = ad.read(path, {"line": 0}, sub=sub)
+                for ev in evs:
+                    ev["sub"] = sub
+                events += evs
+            prompts = [ev for ev in events if ev["type"] == "prompt"]
+            for e in es:
+                turn = e.get("turn") or e.get("start")
+                lo, hi = time_key(turn), time_key(e.get("end") or turn) + 60
+                pid = e["agent"].get("prompt_id")
+                if not pid:
+                    near = [p for p in prompts if p.get("id") and abs(time_key(p["time"]) - lo) < 2]
+                    pid = near[0]["id"] if near else None
+                mine = [ev for ev in events if (pid and ev.get("prompt_id") == pid) or
+                        (not pid and lo <= time_key(ev["time"]) <= hi)]
+                before = json.dumps([e["agent"], e.get("subagent_ids")], sort_keys=True)
+                if pid:
+                    e["agent"]["prompt_id"] = pid
+                note_agent(e, mine)
+                if json.dumps([e["agent"], e.get("subagent_ids")], sort_keys=True) != before:
+                    out["updated"] += 1
+        if not dry:
+            save_entries(entries)
+    return out
 
 
 # ---------------------------------------------------------------- items (what the panel shows)
@@ -1062,7 +1769,8 @@ def summarize(eid):
         parts.append(chunk)
         if budget <= 0:
             break
-    who = "an AI coding agent on the user's behalf" if e["kind"] == "agent" else "the user by hand"
+    who = f"an AI coding agent ({agent_label(agent_name(e)) or 'unknown'}) on the user's behalf" \
+        if e["kind"] == "agent" else "the user by hand"
     prompt = (
         "You write entries for the personal change log of an Omarchy Linux desktop (Arch + Hyprland). "
         "The changes below were made by " + who + ".\n"
@@ -1450,7 +2158,8 @@ def undo(eid, dry):
         t = now()
         nid = "undo-" + (sha or "none")[:10] + "-" + t.strftime("%H%M%S")
         restored = ", ".join(os.path.basename(d["path"]) for d in done[:4]) + (" …" if len(done) > 4 else "")
-        entries.append({"id": nid, "kind": "manual", "undoes": eid, "start": iso(t), "end": iso(t),
+        entries.append({"id": nid, "schema": SCHEMA, "kind": "manual", "agent": {"name": "human"},
+                        "undoes": eid, "start": iso(t), "end": iso(t),
                         "title": undo_title(e.get("title") or eid),
                         "summary": tr("undo.summary", restored) + (" " + tr("undo.skipped", len(skipped)) if skipped else ""),
                         "auto": False, "commits": [sha] if sha else [], "files": {sha: commit_files(sha)} if sha else {},
@@ -1484,7 +2193,7 @@ def build():
     if not st["ready"]:
         # Nothing is recorded yet: the panel offers to set it up.
         return {"generated": iso(now()), "install": "", "entries": [], "baseline": [], "setup": st,
-                "stats": {"entries": 0, "files": 0, "agent": 0, "manual": 0}}
+                "stats": {"entries": 0, "files": 0, "agent": 0, "manual": 0, "agents": {}}}
     entries = load_entries()
     out = []
     for e in entries:
@@ -1494,6 +2203,7 @@ def build():
                     "pending": bool(e.get("dirty")) and e.get("auto", True),
                     "undone": e.get("undone", ""), "undoes": e.get("undoes", ""),
                     "undoable": bool(e.get("commits")),
+                    "agent": agent_out(e),
                     "prompts": [mask_text(p["text"])[:300] for p in e.get("prompts", [])[:3]],
                     "items": items})
     out.sort(key=lambda x: time_key(x["start"]), reverse=True)
@@ -1514,10 +2224,32 @@ def build():
     for g in groups:
         count_lines(g["items"])
     nfiles = len({i["path"] for e in out for i in e["items"] if i["kind"] not in ("command", "package")})
+    agents = {}
+    for e in out:
+        if e["kind"] == "agent":
+            a = agents.setdefault(e["agent"]["name"], {"label": e["agent"]["label"], "entries": 0, "files": set()})
+            a["entries"] += 1
+            a["files"] |= {i["path"] for i in e["items"] if i["kind"] not in ("command", "package")}
+    for a in agents.values():
+        a["files"] = len(a["files"])
     return {"generated": iso(now()), "install": iso(inst), "entries": out, "baseline": groups, "setup": st,
             "stats": {"entries": len(out), "files": nfiles,
                       "agent": sum(1 for e in out if e["kind"] == "agent"),
-                      "manual": sum(1 for e in out if e["kind"] == "manual")}}
+                      "manual": sum(1 for e in out if e["kind"] == "manual"),
+                      "agents": agents}}
+
+
+def agent_out(e):
+    """Who made an entry, for the panel: name, display label, model (short
+    and full), other models, subagents."""
+    a = e.get("agent") or {}
+    name = a.get("name") or ""
+    models = [m for m in (a.get("models") or []) if isinstance(m, str)]
+    model = a.get("model") if isinstance(a.get("model"), str) else ""
+    return {"name": name, "label": agent_label(name) if e.get("kind") == "agent" else "",
+            "model": model, "modelLabel": model_label(model),
+            "models": [model_label(m) for m in models if m != model],
+            "subagents": a.get("subagents", 0) if isinstance(a.get("subagents"), int) else 0}
 
 
 def seed(path):
@@ -1525,11 +2257,11 @@ def seed(path):
     with Lock():
         entries = load_entries()
         for s in spec:
-            e = {"id": s["id"], "kind": s.get("kind", "agent"), "start": s["start"], "end": s.get("end", s["start"]),
+            e = {"id": s["id"], "schema": SCHEMA, "kind": s.get("kind", "agent"), "start": s["start"], "end": s.get("end", s["start"]),
                  "title": s["title"], "summary": s.get("summary", ""), "auto": False, "commits": [],
                  "prompts": [], "commands": [], "ops": [], "notes": s.get("notes", {}), "packages": s.get("packages")}
             if s.get("session"):
-                tp = glob.glob(os.path.join(HOME, ".claude/projects/*", s["session"] + ".jsonl"))
+                tp = [p for p in [ADAPTER_BY_NAME["claude"].find_transcript(s["session"])] if p]
                 if tp:
                     win = (parse_time(s["window"][0]), parse_time(s["window"][1])) if s.get("window") else None
                     prompts, cmds, ops, _, _, _ = read_transcript(tp[0], 0, win)
@@ -1551,6 +2283,7 @@ def seed(path):
                 else:
                     e["ops"].insert(0, {"time": e["start"], "path": fp, "kind": "content", "new": read_text(fp) or "",
                                         "label": x.get("label"), "status": x.get("status", "neu")})
+            migrate_entry(e)
             if s.get("drop_ops"):
                 e["ops"] = [o for o in e["ops"] if not any(d in o["path"] for d in s["drop_ops"])]
             if s.get("drop_commands"):
@@ -1594,7 +2327,9 @@ def systemctl(*args):
 
 
 def hook_installed():
-    hooks = load_json(CLAUDE_SETTINGS, {}).get("hooks")
+    """Whether Claude Code's settings hold the Stop hook."""
+    settings = load_json(CLAUDE_SETTINGS, {})
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
     stop = hooks.get("Stop") if isinstance(hooks, dict) else None
     return any(HOOK_MARK in str(h.get("command", ""))
                for g in (stop if isinstance(stop, list) else []) if isinstance(g, dict)
@@ -1644,6 +2379,10 @@ def status():
             "timer": bool(r and r.stdout.strip() == "enabled"),
             "hook": hook_installed(),
             "claude": os.path.isdir(os.path.dirname(CLAUDE_SETTINGS)),
+            "grok": ADAPTER_BY_NAME["grok"].installed(),
+            # How Grok's turns reach the log: "claude" (it runs Claude Code's
+            # hook), "own" (a hook file of its own), "" (not at all).
+            "grokHook": ADAPTER_BY_NAME["grok"].hook_route(),
             "summaries": summaries_on(),
             "summarizer": bool(summarizer()),
             "language": language(),
@@ -1677,6 +2416,11 @@ def setup(args):
         True if "--claude-hook" in args else os.path.isdir(os.path.dirname(CLAUDE_SETTINGS))
     if want_hook:
         set_hook(True)
+    grok = ADAPTER_BY_NAME["grok"]
+    if "--no-grok-hook" in args or not grok.needs_own_hook():
+        grok.remove_hook()   # never a second call per Grok turn
+    else:
+        grok.install_hook()
     if "--summaries" in args:
         i = args.index("--summaries")
         value = args[i + 1] if i + 1 < len(args) else ""
@@ -1700,6 +2444,7 @@ def uninstall(args):
             pass
     systemctl("daemon-reload")
     set_hook(False)
+    ADAPTER_BY_NAME["grok"].remove_hook()
     if os.path.islink(BIN_LINK) and os.path.realpath(BIN_LINK) == SELF:
         os.remove(BIN_LINK)
     if "--purge" in args:
@@ -1721,6 +2466,11 @@ def main():
         i = a.index("--agent")
         name = a[i + 1] if i + 1 < len(a) else ""
         agent = name if re.fullmatch(r"[a-z][a-z0-9-]{0,19}", name) else "other"
+        del a[i:i + 2]
+    prompt_id = None
+    if "--prompt-id" in a:
+        i = a.index("--prompt-id")
+        prompt_id = _id(a[i + 1] if i + 1 < len(a) else "")
         del a[i:i + 2]
     a = a or ["list"]
     cmd = a[0]
@@ -1755,6 +2505,8 @@ def main():
         if not isinstance(data, dict):
             return
         agent = hook_agent(data)
+        if data.get("subagentType"):
+            return  # a Grok subagent's stop is not the session's: its parent's Stop records it
         sid = data.get("session_id") or data.get("sessionId")
         tp = data.get("transcript_path")
         if not isinstance(sid, str) or not sid:
@@ -1764,6 +2516,9 @@ def main():
         args = [sys.executable, SELF, "record", sid, tp if isinstance(tp, str) else ""]
         if agent != "claude":
             args += ["--agent", agent]
+        pid = _id(data.get("promptId") or data.get("prompt_id"))
+        if pid:
+            args += ["--prompt-id", pid]
         log = open_hook_log()
         try:
             subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
@@ -1774,8 +2529,13 @@ def main():
         if len(a) < 3:
             print(__doc__)
             sys.exit(2)
-        for eid in record(a[1], a[2], agent):
+        for eid in record(a[1], a[2], agent, prompt_id):
             summarize(eid)
+    elif cmd == "backfill":
+        if not os.path.isdir(GITDIR):
+            sys.exit(1)
+        json.dump(backfill("--dry-run" in a), sys.stdout, ensure_ascii=False, indent=1)
+        print()
     elif cmd == "summarize":
         summarize(a[1])
     elif cmd == "seed":
@@ -1812,7 +2572,10 @@ def main():
         sys.exit(0 if res.get("ok") else 1)
     elif cmd == "list":
         for e in sorted(load_entries(), key=lambda x: time_key(x.get("start", ""))):
-            print(f"{e.get('start', '')[:16].replace('T', ' ')}  [{e.get('kind')}]  {e.get('title')}")
+            who = e.get("kind")
+            if who == "agent":
+                who = " ".join(x for x in (agent_name(e), model_label(e["agent"].get("model"))) if x)
+            print(f"{e.get('start', '')[:16].replace('T', ' ')}  [{who}]  {e.get('title')}")
     else:
         print(__doc__)
         sys.exit(2)
