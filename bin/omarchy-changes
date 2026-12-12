@@ -3,8 +3,9 @@
 
 Records what was changed (by coding agents such as Claude Code and Grok, or by
 hand), keeps every state in a private git repository, and produces the JSON
-the change log panel shows. This file is the whole backend; it lives inside
-the plugin folder and is found by the panel through its own path.
+the change log panel shows. This file is the backend (purging lives next to
+it); it lives inside the plugin folder and is found by the panel through its
+own path.
 
   omarchy-changes setup [options] start recording: repository, timer, and the
                                   Stop hooks of the agents that are installed
