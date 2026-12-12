@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "schnitti.changes",
   "name": "Change log",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "schnitti",
   "description": "A timeline of every change to your Omarchy setup, by agents or by hand: what, when, why, down to the lines, with undo and a comparison to a fresh install",
   "kinds": [

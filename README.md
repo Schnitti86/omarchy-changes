@@ -33,6 +33,12 @@ detail. (Screenshots show the German interface.)*
   plugins, scripts and hooks, changed system files, and programs you installed.
 - **Secrets are masked** in the panel (click a line to reveal it) and before
   any text is handed to a summarizer.
+- **Private entries**: an entry with an IBAN, a card number, a private key, an
+  access token, one of your own keywords, or a file under a path you named is
+  hidden in the panel until you open it, never summarized by an AI, and left
+  out of what other agents are shown. Press `p` to decide for yourself.
+- **Note only**: for files like `rclone.conf`, the log notes that they changed
+  but keeps no content.
 - Follows the Omarchy theme and language. English and German are included.
 
 ![The comparison view: changed Omarchy settings, own plugins, own scripts and hooks](screenshot-original.jpg)
@@ -82,13 +88,107 @@ Everything stays on your machine, with one exception you have to switch on.
   secrets in them. It is readable only by you and is never pushed anywhere.
 - **AI summaries are off by default.** Without them, an agent entry is titled
   with your request and a manual entry with its file names. If you switch them
-  on, the diff of each entry (secrets masked by pattern, which is good but not
-  a guarantee) is sent to the summarizer, by default Claude Code's `claude -p`
-  with the Haiku model, to get a short title and summary:
+  on, the diff of each normal entry (secrets masked by pattern, which is good
+  but not a guarantee) is sent to the summarizer, by default Claude Code's
+  `claude -p` with the Haiku model, to get a short title and summary:
 
   ```bash
   omarchy-changes setup --summaries on    # or off
   ```
+
+### Private entries
+
+Every entry is **normal** or **private**:
+
+| | Stored | In the panel | AI summary | Other agents (`context`) |
+|---|---|---|---|---|
+| normal | on this machine | shown | yes, if switched on | agent, time, files, title |
+| private | on this machine | hidden until you click **Show** | never; the title is "Private change · 3 files" | left out |
+
+How an entry becomes private, in this order:
+
+1. **Your choice** always wins, in both directions, and no later check
+   changes it: `p` in the panel, or `omarchy-changes mark ID private|normal`.
+2. **Detection** can only make an entry private, never normal again. It looks
+   at your requests, the commands that ran, the lines added or removed, and
+   the content of agent edits:
+   - IBANs (with their check digits) and card numbers (with the Luhn check),
+     so false alarms are rare
+   - private keys (`-----BEGIN … PRIVATE KEY-----`) and access tokens
+     (`sk-ant-…`, `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…` and similar)
+   - a name like `password`, `secret`, `token` or `api_key`, assigned a value
+     that looks random (letters and digits, high entropy)
+   - your own keywords (see [Configuration](#configuration)), only in file
+     lines and only as whole words, case ignored: `Invoice` matches "invoice"
+     but not "Invoices"; `Invoice*` matches both
+   - amounts of money (`1.234,56 €`) are only a hint in the panel; they do
+     not make an entry private
+3. **Path rules**: files under a path you named, such as `~/Finance/**`.
+4. Otherwise the entry is normal.
+
+Right before anything is sent to the summarizer, the final text is checked
+once more, file names and diff lines included. If a detector finds something
+there, or a line that a private entry added shows up (as a context line of a
+later change to the same file, say), nothing is sent and the entry becomes
+private.
+
+The panel's data (`omarchy-changes json`) never holds a private entry's
+title, request or lines, nor the original of masked lines; the panel fetches
+them only when you click (`omarchy-changes reveal ID`).
+
+After an update from version 1.1 or older, the first run checks every
+existing entry once (a few seconds) and takes note-only files out of the
+repository. `omarchy-changes scan --dry-run` shows beforehand what detection
+would find.
+
+### Note only
+
+Files listed under `private.note_only` are never stored. The log keeps a
+checksum of each (under `~/.local/share/omarchy-changes/state/note-only/`), so
+a change still becomes an entry ("changed", no lines), but it cannot be
+undone. Agent edits of these files are recorded without content, and the
+comparison view does not show them. When a file is switched to note only, it
+leaves the repository in a commit of its own; your file is not touched.
+
+Older entries may still hold content of such files from agent edits, and
+older states stay in the repository's history:
+
+```bash
+omarchy-changes clear-ops --dry-run   # how much older entries still hold
+omarchy-changes clear-ops             # drop it
+```
+
+Removing older states from the repository's history is not possible yet.
+
+### Other agents
+
+`omarchy-changes context [--since 24h] [--agent NAME]` tells one agent what
+others changed lately: agent and model, time, files and title, as data
+marked as such. Request texts are never part of it (a title that is just the
+request becomes the file names), and private entries are left out entirely.
+
+An optional rule makes Claude Code's Read tool stay out of the log's folder.
+It makes reading harder, it is no guarantee: a shell command can still read
+the folder.
+
+```bash
+omarchy-changes setup --claude-deny    # --no-claude-deny takes it out again
+```
+
+### What private cannot do
+
+- Anything running as your user (every agent with a shell) can still read
+  `entries.json` and the repository. Private hides things from the screen,
+  the summarizer and `context`, not from programs.
+- A summary already sent cannot be called back. Marking an entry private
+  later only hides it from now on.
+- The agents' own logs (`~/.claude/projects/…`, `~/.grok/sessions/…`) keep
+  everything, private or not. This plugin does not touch them.
+- An entry you make private by hand has no pattern a detector would find.
+  Its lines can show up as context lines in the next change to the same
+  file. That is why the final text is checked against private entries'
+  lines before anything is sent; on screen, that later entry shows them
+  until it is private too.
 
 ## Configuration
 
@@ -103,7 +203,12 @@ Optional, in `~/.config/omarchy-changes/config.json`. All keys are optional.
   "settings": [".config/myapp/settings.json"],
   "summaries": false,
   "summarizer": ["claude", "-p", "--model", "haiku", "--no-session-persistence"],
-  "language": "de"
+  "language": "de",
+  "private": {
+    "paths": ["~/Finance/**"],
+    "keywords": ["Invoice", "Payslip*"],
+    "note_only": [".config/rclone/rclone.conf"]
+  }
 }
 ```
 
@@ -117,8 +222,13 @@ Optional, in `~/.config/omarchy-changes/config.json`. All keys are optional.
 | `summaries` | `true` to let the summarizer write titles and summaries. |
 | `summarizer` | The command to run. The prompt is appended as the last argument and the command must print a JSON object with `title`, `summary` and `notes`. |
 | `language` | Language of stored titles. Default: Omarchy's language. |
+| `private.paths` | Path rules that make an entry private: `*` within a folder, `**` across folders; relative to your home or under `/etc`. |
+| `private.keywords` | Your words that make an entry private when they appear in a changed file line, as whole words, case ignored. A trailing `*` matches words that start with it. Choose words that are rare outside private matters. |
+| `private.note_only` | Files (or folders) whose content is never stored, only that they changed. Wins over `track` and `settings`. |
 
-Changes to this file apply from the next recording.
+Changes to this file apply from the next recording. New keywords and path
+rules apply to new entries; `omarchy-changes scan` checks the older ones again
+(`--dry-run` only counts).
 
 ## Commands
 
@@ -130,6 +240,10 @@ omarchy-changes undo ID
 omarchy-changes status                # what is set up
 omarchy-changes backfill --dry-run    # what backfill would fill in
 omarchy-changes backfill              # add model, request id and subagents to older entries
+omarchy-changes mark ID private       # or normal; your choice wins over detection
+omarchy-changes context --since 24h   # what changed lately, for another agent
+omarchy-changes scan --dry-run        # how many entries detection would make private
+omarchy-changes clear-ops --dry-run   # content older entries keep of note-only files
 ```
 
 `checkpoint` is useful before an experiment: whatever you change afterwards
@@ -145,8 +259,9 @@ The panel also answers to `omarchy-shell -q schnitti.changes toggle` (and
 `showFilter all|agent|agent:<name>|manual|system`, for example
 `showFilter agent:grok`).
 
-Keys in the panel: `j`/`k` select, `Enter` open or close, `u` undo, `1` `2` `3`
-detail, `f` filter (it steps through each agent too), `v` view, `r` reload.
+Keys in the panel: `j`/`k` select, `Enter` open or close, `u` undo, `p` private
+or normal, `1` `2` `3` detail, `f` filter (it steps through each agent too), `v`
+view, `r` reload.
 
 ## Agents
 
@@ -240,6 +355,13 @@ checkpoint / undo ────────────┘        │            
   commit, not file by file, and is not undone from here.
 - Packages are read with `pacman`.
 - Translated plural forms use "one" and "other" in backend strings.
+- Private is about the screen, the summarizer and other agents, not about
+  programs running as you: see [What private cannot do](#what-private-cannot-do).
+  Detection is pattern matching. It misses what has no pattern, and a keyword
+  that also has an everyday meaning makes harmless entries private; `p` sets
+  them back.
+- Note-only files cannot be undone, and their older states stay in the
+  repository's history.
 
 ## Contributing
 
