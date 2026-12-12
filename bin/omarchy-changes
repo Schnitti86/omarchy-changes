@@ -263,7 +263,8 @@ def git_env():
 
 
 def git(*args, check=True, input=None):
-    r = subprocess.run(["git", "--git-dir", GITDIR, "--work-tree", HOME, "-c", "advice.addEmbeddedRepo=false", *args],
+    r = subprocess.run(["git", "--git-dir", GITDIR, "--work-tree", HOME, "-c", "advice.addEmbeddedRepo=false",
+                        "-c", "rerere.enabled=false", *args],
                        capture_output=True, text=True, input=input, cwd=HOME, env=git_env())
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")

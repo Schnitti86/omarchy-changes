@@ -535,6 +535,17 @@ class EndToEnd(Sandbox):
         self.assertTrue(self.cli_json("undo", self.entry("Signed")["id"])["ok"])
         self.assertEqual(self.read(".config/hypr/hyprland.conf"), "gaps = 5\nborder = 2\n")
 
+    def test_git_rerere_stays_off_with_an_old_rr_cache(self):
+        # Git turns rerere on by itself when the repository has an rr-cache
+        # folder, which a repository made before v1.0.1 may have.
+        self.cli_json("setup", "--no-timer")
+        repo = ".local/share/omarchy-changes/repo"
+        os.makedirs(self.path(repo + "/rr-cache"))
+        self.write(".config/hypr/hyprland.conf", "gaps = 9\n")
+        r = self.run_cli("checkpoint", "With cache")
+        self.assertTrue(r.stdout.startswith("manual-"), r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(self.path(repo + "/MERGE_RR")))
+
     def test_files_of_the_log_are_private(self):
         self.cli_json("setup", "--no-timer", "--no-claude-hook", "--summaries", "off")
         self.write(".config/hypr/hyprland.conf", "gaps = 9\n")
