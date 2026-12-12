@@ -22,7 +22,7 @@ is found by the panel through its own path.
 
 Used by the timer, the hook and the panel:
   omarchy-changes auto            timer entry point: record manual changes
-  omarchy-changes hook            Claude Code Stop hook (reads hook JSON on stdin)
+  omarchy-changes hook            Stop hook of Claude Code, also run by Grok (reads hook JSON on stdin)
   omarchy-changes record ...      what the hook runs in the background
   omarchy-changes summarize ID    write a short title/summary with the summarizer
   omarchy-changes snapshot        commit the tracked files if they changed
@@ -49,6 +49,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HOME = os.path.expanduser("~")
 SELF = os.path.realpath(__file__)
@@ -216,6 +217,20 @@ def iso(t):
 
 
 def parse_time(s):
+    """An aware datetime from ISO 8601 text or a Unix time in seconds,
+    milliseconds or microseconds (Grok writes numbers). ValueError otherwise."""
+    if isinstance(s, (int, float)) and not isinstance(s, bool):
+        x = float(s)
+        if x != x or abs(x) > 1e18:
+            raise ValueError(f"bad time: {s!r}")
+        # Seconds until the year 5138, then milliseconds, then microseconds.
+        x = x / 1e6 if abs(x) >= 1e14 else x / 1e3 if abs(x) >= 1e11 else x
+        try:
+            return dt.datetime.fromtimestamp(x, dt.timezone.utc).astimezone()
+        except (OverflowError, OSError) as err:
+            raise ValueError(f"bad time: {s!r}") from err
+    if not isinstance(s, str):
+        raise ValueError(f"bad time: {s!r}")
     s = s.strip().replace("Z", "+00:00")
     m = re.match(r"(.*[T ]\d\d:\d\d(:\d\d(\.\d+)?)?)([+-]\d\d)(\d\d)$", s)
     if m:
@@ -226,13 +241,30 @@ def parse_time(s):
     return t.astimezone()
 
 
+def time_key(s):
+    """A number to compare or sort stored times by. Text comparison is wrong
+    in the hour that repeats when the clocks go back; unreadable times sort first."""
+    try:
+        return parse_time(s).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return float("-inf")
+
+
+def git_env():
+    """The environment for every git call: no global or system config (a
+    user's rerere, signing, hooks path or aliases must not reach the log's
+    repository, which works on $HOME) and no inherited GIT_* variables, such
+    as an index file or config from a git process that started the agent."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "omarchy-changes", "GIT_AUTHOR_EMAIL": "omarchy-changes@localhost",
+                "GIT_COMMITTER_NAME": "omarchy-changes", "GIT_COMMITTER_EMAIL": "omarchy-changes@localhost"})
+    return env
+
+
 def git(*args, check=True, input=None):
     r = subprocess.run(["git", "--git-dir", GITDIR, "--work-tree", HOME, "-c", "advice.addEmbeddedRepo=false", *args],
-                       capture_output=True, text=True, input=input, cwd=HOME,
-                       env={**os.environ, "GIT_AUTHOR_NAME": "omarchy-changes",
-                            "GIT_AUTHOR_EMAIL": "omarchy-changes@localhost",
-                            "GIT_COMMITTER_NAME": "omarchy-changes",
-                            "GIT_COMMITTER_EMAIL": "omarchy-changes@localhost"})
+                       capture_output=True, text=True, input=input, cwd=HOME, env=git_env())
     if check and r.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip()}")
     return r.stdout
@@ -250,12 +282,57 @@ class Lock:
         self.f.close()
 
 
+HOOK_LOG_MAX = 256 * 1024
+
+
+def open_hook_log():
+    """A file descriptor for the output of the background recording, mode
+    600. Past HOOK_LOG_MAX the log is cut to its newer half. DEVNULL if the
+    data folder does not exist."""
+    if not os.path.isdir(DATA):
+        return subprocess.DEVNULL
+    path = os.path.join(DATA, "hook.log")
+    try:
+        if os.path.getsize(path) > HOOK_LOG_MAX:
+            with open(path, "rb") as f:
+                f.seek(-(HOOK_LOG_MAX // 2), os.SEEK_END)
+                tail = f.read()
+            atomic_write(path, tail[tail.find(b"\n") + 1:])
+    except OSError:
+        pass
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    except OSError:
+        return subprocess.DEVNULL
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def atomic_write(path, data, keep_mode=False):
+    """Replace a file in one step through a temporary file of its own (a
+    unique name, mode 600 from the start). With keep_mode an existing file
+    keeps its permissions; otherwise the result is mode 600."""
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb" if isinstance(data, bytes) else "w") as f:
+            f.write(data)
+        if keep_mode and os.path.exists(path):
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    atomic_write(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def load_entries():
@@ -263,7 +340,7 @@ def load_entries():
 
 
 def save_entries(entries):
-    entries.sort(key=lambda e: e.get("start", ""))
+    entries.sort(key=lambda e: time_key(e.get("start", "")))
     save_json(ENTRIES, entries)
 
 
@@ -306,7 +383,7 @@ def ensure_repo():
         return
     os.makedirs(DATA, exist_ok=True)
     os.chmod(DATA, 0o700)
-    subprocess.run(["git", "init", "-q", "--bare", GITDIR], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "--initial-branch=master", GITDIR], check=True, env=git_env())
     git("config", "core.bare", "false")
     git("config", "core.worktree", HOME)
     git("config", "status.showUntrackedFiles", "no")
@@ -426,59 +503,80 @@ def clean_prompt(c):
     return re.sub(r"\s+", " ", c).strip()[:600]
 
 
+def _text(v):
+    return v if isinstance(v, str) else ""
+
+
+def _transcript_line(d, t, prompts, cmds, ops):
+    """Add what one transcript line holds; True if it was an action or prompt.
+    Anything not shaped like a Claude Code line is skipped, not an error."""
+    found = False
+    m = d.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
+    if d.get("type") == "user" and not d.get("isCompactSummary") and not d.get("isMeta") and is_user_prompt(c):
+        prompts.append({"time": iso(t), "text": clean_prompt(c)})
+        return True
+    if d.get("type") != "assistant" or not isinstance(c, list):
+        return False
+    for b in c:
+        if not isinstance(b, dict) or b.get("type") != "tool_use" or not isinstance(b.get("input"), dict):
+            continue
+        name, inp = b.get("name"), b["input"]
+        if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            fp = _text(inp.get("file_path"))
+            if not relevant(fp):
+                continue
+            if name == "Write":
+                ops.append({"time": iso(t), "path": fp, "kind": "write", "new": _text(inp.get("content"))})
+            elif name == "MultiEdit":
+                for e in inp.get("edits") if isinstance(inp.get("edits"), list) else []:
+                    if isinstance(e, dict):
+                        ops.append({"time": iso(t), "path": fp, "kind": "edit",
+                                    "old": _text(e.get("old_string")), "new": _text(e.get("new_string"))})
+            else:
+                ops.append({"time": iso(t), "path": fp, "kind": "edit",
+                            "old": _text(inp.get("old_string")), "new": _text(inp.get("new_string"))})
+            found = True
+        elif name == "Bash":
+            cmd = _text(inp.get("command"))
+            if MUTATING.search(cmd) and not READONLY_START.match(cmd.split("\n")[0]) or MUTATING.search(cmd) and "\n" in cmd:
+                cmds.append({"time": iso(t), "cmd": cmd[:4000], "why": _text(inp.get("description"))[:200]})
+                found = True
+    return found
+
+
 def read_transcript(path, start_line=0, window=None):
-    """Return (prompts, commands, ops, last_line, first_ts, last_ts)."""
+    """Return (prompts, commands, ops, last_line, first_ts, last_ts).
+
+    A line that is not a JSON object, has no readable time or holds
+    unexpected shapes is skipped; nothing in a transcript stops the run. A last
+    line without its newline is still being written: it is left for next time."""
     prompts, cmds, ops = [], [], []
     first = last = None
     n = 0
     try:
-        f = open(path)
+        f = open(path, encoding="utf-8", errors="replace")
     except OSError:
         return prompts, cmds, ops, start_line, None, None
     with f:
-        for n, l in enumerate(f, 1):
-            if n <= start_line:
+        for i, l in enumerate(f, 1):
+            if not l.endswith("\n"):
+                break
+            n = i
+            if i <= start_line:
                 continue
             try:
                 d = json.loads(l)
-            except ValueError:
+                if not isinstance(d, dict) or not d.get("timestamp"):
+                    continue
+                t = parse_time(d["timestamp"])
+                if window and not (window[0] <= t <= window[1]):
+                    continue
+                if _transcript_line(d, t, prompts, cmds, ops):
+                    first = first or t
+                    last = t
+            except (ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError):
                 continue
-            ts = d.get("timestamp")
-            if not ts:
-                continue
-            t = parse_time(ts)
-            if window and not (window[0] <= t <= window[1]):
-                continue
-            m = d.get("message") or {}
-            c = m.get("content")
-            if d.get("type") == "user" and not d.get("isCompactSummary") and not d.get("isMeta") and is_user_prompt(c):
-                prompts.append({"time": iso(t), "text": clean_prompt(c)})
-                first = first or t
-                last = t
-            elif d.get("type") == "assistant" and isinstance(c, list):
-                for b in c:
-                    if b.get("type") != "tool_use":
-                        continue
-                    name, inp = b.get("name"), b.get("input") or {}
-                    if name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-                        fp = inp.get("file_path", "")
-                        if not relevant(fp):
-                            continue
-                        if name == "Write":
-                            ops.append({"time": iso(t), "path": fp, "kind": "write", "new": inp.get("content", "")})
-                        elif name == "MultiEdit":
-                            for e in inp.get("edits", []):
-                                ops.append({"time": iso(t), "path": fp, "kind": "edit", "old": e.get("old_string", ""), "new": e.get("new_string", "")})
-                        else:
-                            ops.append({"time": iso(t), "path": fp, "kind": "edit", "old": inp.get("old_string", ""), "new": inp.get("new_string", "")})
-                        first = first or t
-                        last = t
-                    elif name == "Bash":
-                        cmd = inp.get("command", "")
-                        if MUTATING.search(cmd) and not READONLY_START.match(cmd.split("\n")[0]) or MUTATING.search(cmd) and "\n" in cmd:
-                            cmds.append({"time": iso(t), "cmd": cmd[:4000], "why": (inp.get("description") or "")[:200]})
-                            first = first or t
-                            last = t
     return prompts, cmds, ops, n, first, last
 
 
@@ -538,9 +636,9 @@ TURNS = os.path.join(DATA, "turns.json")
 def turn_of(sid, prompts, turns):
     """The request a session is working on: its latest prompt in the new part
     of the transcript, else the one it was on last time."""
-    latest = max((p["time"] for p in prompts), default=None)
+    latest = max((p["time"] for p in prompts), key=time_key, default=None)
     known = turns.get(sid)
-    return max(t for t in (latest, known) if t) if (latest or known) else None
+    return max((t for t in (latest, known) if t), key=time_key) if (latest or known) else None
 
 
 def turn_entry(entries, sid, turn, tp, t):
@@ -582,9 +680,9 @@ def commit_and_attribute(message, session=None, transcript=None):
     acts = {}
     if session:
         acts[session] = (transcript,) + session_activity(transcript, offsets.get(session, 0))
-    for tp in glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl")):
+    for tp in recent_files(os.path.join(HOME, ".claude/projects/*/*.jsonl"), 1800):
         sid = os.path.basename(tp)[:-6]
-        if sid in acts or dt.datetime.now().timestamp() - os.path.getmtime(tp) > 1800:
+        if sid in acts:
             continue
         a = session_activity(tp, offsets.get(sid, 0))
         if a[1] or a[2]:
@@ -622,10 +720,11 @@ def commit_and_attribute(message, session=None, transcript=None):
             turns[session] = turn
         # Only this request's prompt belongs to its entry; earlier prompts in
         # the same stretch were turns that changed nothing.
-        prompts = [p for p in prompts if not turn or p["time"] >= turn]
         if turn:
-            cmds = [c for c in cmds if c["time"] >= turn]
-            ops = [o for o in ops if o["time"] >= turn]
+            since = time_key(turn)
+            prompts = [p for p in prompts if time_key(p["time"]) >= since]
+            cmds = [c for c in cmds if time_key(c["time"]) >= since]
+            ops = [o for o in ops if time_key(o["time"]) >= since]
         e = None
         for x in entries:
             if x.get("session") == session and x.get("turn") == turn and turn:
@@ -651,16 +750,53 @@ def commit_and_attribute(message, session=None, transcript=None):
     return touched
 
 
-def record(session, transcript, cwd=""):
+def grok_home():
+    return os.environ.get("GROK_HOME") or os.path.join(HOME, ".grok")
+
+
+def hook_agent(data):
+    """Which agent sent a Stop hook. Grok runs the hooks in Claude Code's
+    settings too; its payload has the camelCase key hookEventName next to
+    Claude's snake_case keys. The environment only decides when the payload
+    says nothing, since GROK_* variables can leak into a Claude Code process
+    started from a Grok shell."""
+    if "hookEventName" in data:
+        return "grok"
+    if "hook_event_name" in data:
+        return "claude"
+    return "grok" if os.environ.get("GROK_HOOK_EVENT") or os.environ.get("GROK_SESSION_ID") else "claude"
+
+
+def record(session, transcript, agent="claude"):
     with Lock():
+        if agent != "claude":
+            # Grok has no transcript reader yet: record its changes right away
+            # as "by hand" so that no Claude Code session picks them up later.
+            return commit_and_attribute(f"{agent.capitalize()} session {session}".strip())
         return commit_and_attribute(f"Claude session {session}", session, transcript)
 
 
+def recent_files(pattern, seconds):
+    out = []
+    t = dt.datetime.now().timestamp()
+    for p in glob.glob(pattern):
+        try:
+            if t - os.path.getmtime(p) < seconds:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def agent_busy(seconds=600):
+    """Transcripts of Claude Code or Grok sessions written to in the last ten minutes."""
+    return recent_files(os.path.join(HOME, ".claude/projects/*/*.jsonl"), seconds) + \
+        recent_files(os.path.join(grok_home(), "sessions/*/*/updates.jsonl"), seconds)
+
+
 def auto():
-    """Timer: record manual changes, unless a Claude session is busy."""
-    recent = [p for p in glob.glob(os.path.join(HOME, ".claude/projects/*/*.jsonl"))
-              if dt.datetime.now().timestamp() - os.path.getmtime(p) < 600]
-    if recent and "--force" not in sys.argv:
+    """Timer: record manual changes, unless an agent session is busy."""
+    if agent_busy() and "--force" not in sys.argv:
         return
     with Lock():
         touched = commit_and_attribute("Manual changes")
@@ -737,8 +873,8 @@ def gitlink_lines(base, last, f):
     if b:
         lines.append(line("+", b[:12]))
     if a and b:
-        r = subprocess.run(["git", "-C", os.path.join(HOME, f), "log", "--oneline", "-20", f"{a}..{b}"],
-                           capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", os.path.join(HOME, f), "log", "--no-color", "--oneline", "-20", f"{a}..{b}"],
+                           capture_output=True, text=True, env=git_env())
         if r.returncode == 0:
             lines += [line(" ", l) for l in r.stdout.splitlines()]
     return lines
@@ -1095,13 +1231,15 @@ def baseline():
 
 def git_blob(rev, rel):
     """(bytes, mode) of a path at a revision, or (None, None) if absent."""
-    r = subprocess.run(["git", "--git-dir", GITDIR, "ls-tree", rev, "--", rel], capture_output=True, text=True, cwd=HOME)
+    r = subprocess.run(["git", "--git-dir", GITDIR, "ls-tree", rev, "--", rel], capture_output=True, text=True,
+                       cwd=HOME, env=git_env())
     if r.returncode != 0 or not r.stdout.strip():
         return None, None
     mode, _, sha = r.stdout.split("\t")[0].split()
     if mode == "160000":
         return sha.encode(), mode
-    data = subprocess.run(["git", "--git-dir", GITDIR, "cat-file", "-p", sha], capture_output=True, cwd=HOME).stdout
+    data = subprocess.run(["git", "--git-dir", GITDIR, "cat-file", "-p", sha], capture_output=True, cwd=HOME,
+                          env=git_env()).stdout
     return data, mode
 
 
@@ -1185,14 +1323,26 @@ def apply_action(a):
             os.remove(full)
         os.symlink(a["before"].decode(), full)
         return
-    tmp = full + ".omarchy-undo.tmp"
-    with open(tmp, "wb") as f:
-        f.write(a["before"])
     if a.get("mode") == "100755" or (os.path.exists(full) and os.access(full, os.X_OK)):
-        os.chmod(tmp, 0o755)
+        mode = 0o755
     elif os.path.exists(full):
-        os.chmod(tmp, os.stat(full).st_mode & 0o777)
-    os.replace(tmp, full)
+        mode = os.stat(full).st_mode & 0o777
+    else:
+        mask = os.umask(0o022)
+        os.umask(mask)
+        mode = 0o666 & ~mask
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(full), prefix="." + os.path.basename(full) + ".", suffix=".omarchy-undo.tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(a["before"])
+        os.chmod(tmp, mode)
+        os.replace(tmp, full)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # Runs as root through pkexec: a fixed script, file names only as arguments.
@@ -1206,29 +1356,33 @@ ROOT_SCRIPT = ('set -eu; while [ "$#" -ge 4 ]; do a=$1; m=$2; s=$3; d=$4; shift 
 
 def run_root(actions):
     """Apply /etc actions with one pkexec prompt. Returns (ok, error)."""
-    tmp = os.path.join(DATA, "undo-tmp")
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, mode=0o755)
-    args = []
-    for i, a in enumerate(actions):
-        src = os.path.join(tmp, str(i))
-        with open(src, "wb") as f:
-            f.write(a["before"] or b"")
-        os.chmod(src, 0o644)
-        try:
-            mode = "%o" % (os.stat(a["path"]).st_mode & 0o777)
-        except OSError:
-            mode = "644"
-        args += [a["action"], mode, src, a["path"]]
-    cmd = ["/usr/bin/sh", "-c", ROOT_SCRIPT, "omarchy-changes"] + args
-    n = len(actions)
-    reason = tr("root.reason", n, n=n)
-    subprocess.run(["omarchy-shell", "-q", "omarchy.polkit", "expect", " ".join(cmd), reason],
-                   capture_output=True, timeout=10)
+    # A folder of its own, mode 700, files mode 600: root reads them anyway,
+    # and the target's mode is set by `install -m`.
+    tmp = tempfile.mkdtemp(dir=DATA, prefix="undo-")
     try:
-        r = subprocess.run(["pkexec"] + cmd, capture_output=True, text=True, timeout=600)
-    except subprocess.TimeoutExpired:
-        return False, tr("error.noPassword")
+        args = []
+        for i, a in enumerate(actions):
+            src = os.path.join(tmp, str(i))
+            fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(a["before"] or b"")
+            try:
+                mode = "%o" % (os.stat(a["path"]).st_mode & 0o777)
+            except OSError:
+                mode = "644"
+            args += [a["action"], mode, src, a["path"]]
+        cmd = ["/usr/bin/sh", "-c", ROOT_SCRIPT, "omarchy-changes"] + args
+        n = len(actions)
+        reason = tr("root.reason", n, n=n)
+        try:
+            subprocess.run(["omarchy-shell", "-q", "omarchy.polkit", "expect", " ".join(cmd), reason],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            r = subprocess.run(["pkexec"] + cmd, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return False, tr("error.noPassword")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     if r.returncode in (126, 127):
@@ -1341,14 +1495,14 @@ def build():
                     "undoable": bool(e.get("commits")),
                     "prompts": [mask_text(p["text"])[:300] for p in e.get("prompts", [])[:3]],
                     "items": items})
-    out.sort(key=lambda x: x["start"], reverse=True)
+    out.sort(key=lambda x: time_key(x["start"]), reverse=True)
     by_session = {}
     for e in entries:
         if e.get("session"):
             by_session.setdefault(e["session"], []).append(e["id"])
     order = {}
     for sid, ids in by_session.items():
-        ids.sort(key=lambda i: find_entry(entries, i).get("start", ""))
+        ids.sort(key=lambda i: time_key(find_entry(entries, i).get("start", "")))
         for n, i in enumerate(ids, 1):
             order[i] = (n, len(ids))
     for e in out:
@@ -1473,22 +1627,14 @@ def set_hook(on):
         if not hooks:
             del settings["hooks"]
     os.makedirs(os.path.dirname(CLAUDE_SETTINGS), exist_ok=True)
-    tmp = CLAUDE_SETTINGS + ".omarchy-changes.tmp"
-    with open(tmp, "w") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, CLAUDE_SETTINGS)
+    atomic_write(CLAUDE_SETTINGS, json.dumps(settings, ensure_ascii=False, indent=2) + "\n", keep_mode=True)
 
 
 def set_user_config(key, value):
     c = user_config()
     c[key] = value
     os.makedirs(os.path.dirname(USER_CONFIG), exist_ok=True)
-    tmp = USER_CONFIG + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(c, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-    os.replace(tmp, USER_CONFIG)
+    atomic_write(USER_CONFIG, json.dumps(c, ensure_ascii=False, indent=2) + "\n", keep_mode=True)
 
 
 def status():
@@ -1569,6 +1715,12 @@ def main():
         if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", code):
             LANG = code
         del a[i:i + 2]
+    agent = "claude"
+    if "--agent" in a:
+        i = a.index("--agent")
+        name = a[i + 1] if i + 1 < len(a) else ""
+        agent = name if re.fullmatch(r"[a-z][a-z0-9-]{0,19}", name) else "other"
+        del a[i:i + 2]
     a = a or ["list"]
     cmd = a[0]
     if os.environ.get(CHILD_ENV) and cmd in ("hook", "record", "auto"):
@@ -1597,16 +1749,31 @@ def main():
     elif cmd == "hook":
         try:
             data = json.load(sys.stdin)
-        except ValueError:
+        except (ValueError, UnicodeDecodeError):
             return
-        sid, tp = data.get("session_id"), data.get("transcript_path")
-        if not sid or not tp:
+        if not isinstance(data, dict):
             return
-        log = open(os.path.join(DATA, "hook.log"), "a") if os.path.isdir(DATA) else subprocess.DEVNULL
-        subprocess.Popen([sys.executable, SELF, "record", sid, tp],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        agent = hook_agent(data)
+        sid = data.get("session_id") or data.get("sessionId")
+        tp = data.get("transcript_path")
+        if not isinstance(sid, str) or not sid:
+            return
+        if agent == "claude" and (not isinstance(tp, str) or not tp):
+            return
+        args = [sys.executable, SELF, "record", sid, tp if isinstance(tp, str) else ""]
+        if agent != "claude":
+            args += ["--agent", agent]
+        log = open_hook_log()
+        try:
+            subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        finally:
+            if isinstance(log, int) and log >= 0:
+                os.close(log)
     elif cmd == "record":
-        for eid in record(a[1], a[2]):
+        if len(a) < 3:
+            print(__doc__)
+            sys.exit(2)
+        for eid in record(a[1], a[2], agent):
             summarize(eid)
     elif cmd == "summarize":
         summarize(a[1])
@@ -1643,7 +1810,7 @@ def main():
             summarize(pid)
         sys.exit(0 if res.get("ok") else 1)
     elif cmd == "list":
-        for e in sorted(load_entries(), key=lambda x: x.get("start", "")):
+        for e in sorted(load_entries(), key=lambda x: time_key(x.get("start", ""))):
             print(f"{e.get('start', '')[:16].replace('T', ' ')}  [{e.get('kind')}]  {e.get('title')}")
     else:
         print(__doc__)
